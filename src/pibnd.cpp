@@ -21,17 +21,16 @@
 #define TAU         MSGS
 #define ANEX_E_INF  TAU
 #endif
-/* The mix-net's own instance: a trustee's MSGS commitments to the drowning noise
- * E_i of its partial decryptions, the relation again the commitment equation
- * with E_i as the committed message, so V is WIDTH + 1 here too. What differs
- * from the instance above is the last row's infinity norm, which is the
- * drowning bound BOUND_D, E_i being drawn from [0, BOUND_D). The Makefile
+/* The mix-net's own instance: a trustee's MSGS commitments to the flooding
+ * noise E_i of its partial decryptions, the relation again the commitment
+ * equation with E_i as the committed message, so V is WIDTH + 1 here too. What
+ * differs from the instance above is the last row, E_i from D_{SIGMA_F}:
+ * sigma-hat is sized for that below, not for an infinity norm. The Makefile
  * selects it with -DPIBND_DEC, and the API below is then named pibnd_dec_*. */
 #ifdef PIBND_DEC
 #define PIBND_V     (WIDTH+1)
 #undef TAU
 #define TAU         MSGS
-#define ANEX_E_INF  atof(BOUND_D)
 #endif
 
 /* Number of witness components. The mix-net's own instance of this proof has
@@ -62,7 +61,8 @@
 
 /* How many times the prover retries rejection sampling before giving up and
  * emitting the masked opening it has. An honest prover passes both checks with
- * probability about 1/3, so giving up is a 3^-64 event; a prover whose witness
+ * probability about 0.58, or 0.23 in the decryption build, whose last row is
+ * tested against the halfspace, so giving up is a 2^-24 event at worst; a prover whose witness
  * is not short never passes, and emitting the opening lets the verifier reject
  * it on the norm test instead of looping here forever. */
 #define PIBND_TRIES 64
@@ -99,20 +99,57 @@
 static const double SIGMA_ANEX =
 		0.954 * BETA * DEGREE * sqrt(ANEX_K * (double) NTI * TAU / 2.0);
 
+#ifdef PIBND_DEC
+/* The smallest t >= 1 with (t e^((1 - t^2) / 2))^dim <= 2^-128: a Gaussian
+ * vector of dimension dim and width sigma is longer than t sigma sqrt(dim)
+ * with no more than that probability (chi_tail of scripts/flooding_params.py). */
+static double pibnd_chi_tail(double dim) {
+	double lo = 1.0, hi = 10.0;
+
+	for (int i = 0; i < 200; i++) {
+		double t = (lo + hi) / 2;
+
+		if (dim * (log(t) + (1 - t * t) / 2) <= -128 * log(2.0)) {
+			hi = t;
+		} else {
+			lo = t;
+		}
+	}
+	return hi;
+}
+
+/*
+ * sigma-hat_ANEx, for the last row, when that is the trustee's Gaussian noise.
+ * The challenges are bits, so each of the NTI columns of S'C' on that row sums
+ * at most TAU of the E_i, with no ring multiplication: a Gaussian of width at
+ * most SIGMA_F sqrt(TAU) in each of N NTI coefficients, and ||S'C'|| is at most
+ * SIGMA_F sqrt(TAU) sqrt(N NTI) times the tail factor but with probability
+ * 2^-128. sigma-hat is that bound, which the rejection test on this row allows
+ * (pibnd_rej_sampling, halfspace) -- sqrt(N) where the bound for a row known
+ * only by its infinity norm has N, and 2^48.8 at MSGS = 1000 where the 2^40
+ * drowning needed 2^73.3. It sets the slack of the proof, and through it q.
+ */
+static const double SIGMA_ANEX_HAT = SIGMA_F * sqrt((double) TAU)
+		* sqrt((double) DEGREE * NTI) * pibnd_chi_tail((double) DEGREE * NTI);
+/* Only the last row is a Gaussian vector of known width, so only it is tested
+ * against the halfspace. */
+static const bool ANEX_HAT_HALF = true;
+#else
 /*
  * sigma-hat_ANEx, for the last row: same derivation, one row instead of k.
  */
 static const double SIGMA_ANEX_HAT =
 		0.954 * ANEX_E_INF * DEGREE * sqrt((double) NTI * TAU / 2.0);
+static const bool ANEX_HAT_HALF = false;
+#endif
 
-/* Whether the last row is too wide for a single draw. sigma-hat_ANEx runs
- * past 2^70 when the last witness row is the mix-net's decryption noise, whose
- * infinity norm is far above BETA, and then it is drawn as a convolution of two
- * narrower samples (pibnd_sample_wide below). When the row is as short as the
- * others -- the proof of shuffle bounds a committed constant with it -- sigma-hat
- * is a few thousand and the double sampler covers it directly; it does up to
- * 2.9 * 10^16, past the 2^54 where this switches. */
-static const bool ANEX_HAT_LARGE = SIGMA_ANEX_HAT > 0x1p54;
+/* Whether the last row is too wide for a single draw. sigma-hat_ANEx ran past
+ * 2^70 when the last witness row was the 2^40 drowning noise, and is 2^48.8
+ * for the flooding noise at MSGS = 1000; past 2^50 it is drawn as a
+ * convolution of two narrower samples (pibnd_sample_wide below). The double
+ * sampler covers it directly below that: it does up to 1.8 * 10^15, which is
+ * 2^50.7 (src/sample_z_small.c). */
+static const bool ANEX_HAT_LARGE = SIGMA_ANEX_HAT > 0x1p50;
 
 /* A params::poly_q is 64 KiB, so the matrices dimensioned by TAU or NTI are far
  * too large to be locals: s and t alone are 600 MiB at the default
@@ -178,7 +215,7 @@ static void pibnd_hash(uint8_t h[BLAKE3_OUT_LEN], params::poly_q A[R][V],
 }
 
 static int pibnd_rej_sampling(params::poly_q Z[V][NTI],
-		params::poly_q SC[V][NTI], int lo, int hi, double s2) {
+		params::poly_q SC[V][NTI], int lo, int hi, double s2, bool half) {
 	__int128 a[params::poly_q::degree], b[params::poly_q::degree];
 	params::poly_q t;
 	long double dot = 0, norm = 0;
@@ -227,10 +264,22 @@ static int pibnd_rej_sampling(params::poly_q Z[V][NTI],
 	 * section 8's six bits are ever reclaimed this flips back. Dropping it also
 	 * stops the transcript leaking which halfspace the opening fell in, which
 	 * is one of the three things 4.2 lists. */
-	M = exp((24.0 * sqrt(s2 * (double) norm) + (double) norm) / (2.0 * s2));
-	r = (double) (-2.0L * dot + norm);
-	r = r / (2.0 * s2);
-	r = exp(r) / M;
+	if (half) {
+		/* The halfspace test of [LNS21], for the decryption noise, whose
+		 * sigma-hat is no more than ||sc||: reject on <z, sc> < 0, and else
+		 * accept with probability r for M = exp(||sc||^2 / 2 s2), which is
+		 * exact there since the ratio is below M on that halfspace, and
+		 * leaves r = exp(-<z, sc> / s2). An honest prover passes it about
+		 * 1 / (2 M) = 0.30 of the time at sigma-hat = ||sc||, and more as
+		 * ||sc|| falls below its tail bound; the transcript tells which
+		 * halfspace z is in, one bit on the noise per proof. */
+		r = dot < 0 ? 0.0 : exp((double) (-dot / s2));
+	} else {
+		M = exp((24.0 * sqrt(s2 * (double) norm) + (double) norm) / (2.0 * s2));
+		r = (double) (-2.0L * dot + norm);
+		r = r / (2.0 * s2);
+		r = exp(r) / M;
+	}
 	result = mpf_get_d(u) > r;
 
 	mpf_clear(u);
@@ -408,11 +457,11 @@ static int pibnd_prover(uint8_t h[BLAKE3_OUT_LEN], params::poly_q Z[V][NTI],
 			}
 		}
 		/* Two checks: rows 1..k against sigma_ANEx, the last against
-		 * sigma-hat_ANEx. Each succeeds with probability 1/sqrt(3). */
+		 * sigma-hat_ANEx (and its halfspace, in the decryption build). */
 		rej0 = pibnd_rej_sampling(Z, SC, 0, ANEX_K,
-				SIGMA_ANEX * SIGMA_ANEX);
+				SIGMA_ANEX * SIGMA_ANEX, false);
 		rej1 = pibnd_rej_sampling(Z, SC, ANEX_K, V,
-				SIGMA_ANEX_HAT * SIGMA_ANEX_HAT);
+				SIGMA_ANEX_HAT * SIGMA_ANEX_HAT, ANEX_HAT_HALF);
 	} while ((rej0 || rej1) && ++tries < PIBND_TRIES);
 
 	return !(rej0 || rej1);

@@ -67,8 +67,9 @@ using namespace std;
 /* Parties that run the distributed decryption protocol: the trustees, set
  * like the other election sizes with make CONFIG="-DPARTIES=...". It can only
  * be 4: the decryption budget B_DDec = 2 p xi^2 B-hat_Bnd that q is sized
- * against, and the drowning noise each trustee adds, are for xi = 4 (see
- * SOUNDNESS.md, section 8). Another value needs both recomputed. */
+ * against, and the flooding noise each trustee adds, are for xi = 4 (see
+ * SOUNDNESS.md, section 8, and scripts/flooding_params.py). Another value
+ * needs both recomputed. */
 #ifndef PARTIES
 #define PARTIES     4
 #endif
@@ -92,12 +93,15 @@ using namespace std;
 #define RAND_L2SQ   462672
 #define REENC_DIGITS 5
 #define RAND_INF    121
-/* Security level for Distributed Decryption. */
-#define BGVSEC      40
-/* Bound for Distributed Decryption: 2^BGVSEC * (B_Dec / (p * xi)), the paper's
- * smudging bound. It must stay below q/(2p), so it is tied to q and had to be
- * recomputed when the ring moved from 124 to 78 bits. */
-#define BOUND_D     "11260098580054016"
+/* The trustees' flooding noise, in place of the paper's 2^40 drowning: each
+ * partial decryption t_j = s_j u + p E_j adds E_j from D_{SIGMA_F}, drawn
+ * again past a coefficient of B_E, which is the l_inf bound that holds of
+ * every one of the trustees' V_max E_j but with probability 2^-128. SIGMA_F is
+ * what conditions (2) and (3) of adaptive Hint-MLWE need for the key and the
+ * randomness to stay hidden after one hint per trustee and ballot
+ * (scripts/flooding_params.py). */
+#define SIGMA_F     21103368759.250145
+#define B_E         314894678312LL
 
 namespace params {
     using poly_p = zq::poly<DEGREE>;

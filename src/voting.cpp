@@ -21,8 +21,9 @@
  *      of known values over those commitments. The next server takes the
  *      published list as input.
  *   4. Decryption: each trustee publishes its partial decryption
- *      t_ij = s_j u_i + p E_ij of every ciphertext of the last list, with noise
- *      drowning, a commitment to each E_ij, a linear proof per ciphertext that
+ *      t_ij = s_j u_i + p E_ij of every ciphertext of the last list, with
+ *      Gaussian flooding noise E_ij, a PRF of the ciphertext under its share,
+ *      a commitment to each E_ij, a linear proof per ciphertext that
  *      the openings of [[s_j]] and [[E_ij]] satisfy that equation, and one
  *      amortized Pi_BND that every E_ij is bounded (pibnd.h, pibnd_dec_*):
  *      Pi_DDec of the paper. Anyone checks the proofs, combines the shares
@@ -206,7 +207,7 @@ static vector < params::poly_q > as_message(bgvenc_t & c) {
  * Trustee j has its key share s_j committed as S_j = [[s_j]] at key
  * generation. For the i-th ciphertext (u_i, v_i) of the last list it publishes
  * its partial decryption t_ij = s_j u_i + p E_ij, a commitment Y_ij = [[E_ij]]
- * to the drowning noise, and the proof below that the openings of S_j and
+ * to the flooding noise, and the proof below that the openings of S_j and
  * Y_ij satisfy u_i s + p E = t_ij. Its proof that every E_ij is short is one
  * amortized Pi_BND over the Y_ij (pibnd_dec_prove). Both messages sit in the
  * first slot of their commitments, so only c1 and c2[0] are involved.
@@ -754,7 +755,7 @@ static void test() {
 	} TEST_END;
 
 	/* Decryption. Each trustee in turn publishes its partial decryption of
-	 * every ciphertext of the last list, a commitment to each drowning noise
+	 * every ciphertext of the last list, a commitment to each flooding noise
 	 * and a linear proof per ciphertext, then one Pi_BND over all of its noise.
 	 * A linear proof is checked as soon as it is produced, as the proof of
 	 * shuffle does with its own, so only one is ever live. */
@@ -962,16 +963,17 @@ static void test() {
 	} TEST_END;
 
 	TEST_ONCE("a trustee whose noise is out of bounds is rejected") {
-		/* A share t = s u + p E' whose E' has a coefficient of 2^84, far past
-		 * BOUND_D and the slack of the relaxed proof: the linear proof holds,
-		 * since the share is consistent with its commitment, and only the
-		 * norm bound can fail. */
+		/* A share t = s u + p E' whose E' has a coefficient of 2^58, past the
+		 * slack of the relaxed proof, 2 sqrt(2N) sigma-hat = 2^56.3 at
+		 * MSGS = 1000 and less below that, though the 2^40 drowning it replaced
+		 * was 2^80.8 wide: the linear proof holds, since the share is
+		 * consistent with its commitment, and only the norm bound can fail. */
 		__int128 cf[DEGREE] = { };
 		params::poly_q big, ent;
 		pibnd_dec_t *bp;
 		int lin;
 
-		cf[0] = (__int128) 1 << 84;
+		cf[0] = (__int128) 1 << 58;
 		util::set_signed(big, cf);
 		E[0] = E[0] + big;
 		commit_one(Y[0], ry[0], E[0], key);

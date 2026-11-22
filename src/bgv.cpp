@@ -4,6 +4,7 @@
 #include <sys/random.h>
 #include <cstdlib>
 #include "sample_z_small.h"
+#include "blake3.h"
 
 void ghl_sample_message(params::poly_q & m) {
 	// Sample a short polynomial.
@@ -80,7 +81,7 @@ void bgv_rdc(params::poly_p & m) {
 /* A polynomial with coefficients from D_sigma, centred at zero, in the
  * coefficient domain; the squared norm and largest coefficient are added to
  * the running totals for the caller's rejection test. */
-static void bgv_sample_gauss(params::poly_q & r, double sigma, int64_t & l2,
+static void bgv_sample_gauss(params::poly_q & r, double sigma, __int128 & l2,
 		int64_t & linf) {
 	__int128 v[DEGREE];
 
@@ -88,7 +89,7 @@ static void bgv_sample_gauss(params::poly_q & r, double sigma, int64_t & l2,
 		int64_t z = sample_z(0.0, sigma);
 
 		v[i] = z;
-		l2 += z * z;
+		l2 += (__int128) z * z;
 		linf = max(linf, z < 0 ? -z : z);
 	}
 	util::set_signed(r, v);
@@ -98,7 +99,8 @@ static void bgv_sample_gauss(params::poly_q & r, double sigma, int64_t & l2,
  * ||(s, e)||_2^2 > KEY_L2SQ, which the hint analysis bounds the key by. */
 void bgv_keygen(bgvkey_t & pk, params::poly_q & sk) {
 	params::poly_q e;
-	int64_t l2, linf;
+	__int128 l2;
+	int64_t linf;
 
 	do {
 		l2 = linf = 0;
@@ -132,7 +134,8 @@ void bgv_encrypt_rand(bgvenc_t & c, bgvkey_t & pk, params::poly_p & m,
 		params::poly_q & r_out, params::poly_q & e1_out, params::poly_q & e2_out) {
 	std::array < mpz_t, DEGREE > coeffs;
 	params::poly_q e1, e2, r;
-	int64_t l2, linf;
+	__int128 l2;
+	int64_t linf;
 
 	/* (r, e1, e2) from D_{SIGMA_R}, drawn again past the l2 bound the ballot
 	 * proof shows or the l_inf bound the proof of re-encryption shows. */
@@ -209,43 +212,48 @@ void bgv_decrypt(params::poly_p & m, bgvenc_t & c, params::poly_q & sk) {
 	}
 }
 
-/* As bgv_distdec, and also return the drowning noise E_j, in the coefficient
+/* As bgv_distdec, and also return the flooding noise E_j, in the coefficient
  * domain, which the trustee's proof of correct decryption commits to:
- * t_j = s_j u + p E_j, E_j drawn from [0, BOUND_D). */
+ * t_j = s_j u + p E_j, E_j from D_{SIGMA_F}, drawn again past a coefficient of
+ * B_E. E_j is a PRF of the ciphertext under the trustee's share: the stream it
+ * is drawn from is keyed with a hash of s_j, u and v. Asked to decrypt the same
+ * ciphertext twice, a trustee then publishes the same share, not a second hint
+ * on its key and on the ciphertext's randomness; the hint count
+ * scripts/flooding_params.py sizes SIGMA_F for is one per trustee and ballot. */
 void bgv_distdec_noise(params::poly_q & tj, params::poly_q & Ej_out,
 		bgvenc_t & c, params::poly_q & sj) {
-	std::array < mpz_t, DEGREE > coeffs;
-	params::poly_q mj, Ej;
-	mpz_t qDivBy2, bound;
+	static const char label[] = "lvm flooding noise, v1";
+	const size_t bytes = sizeof(*sj.data()) * DEGREE;
+	uint8_t seed[BLAKE3_OUT_LEN];
+	blake3_hasher hasher;
+	params::poly_q Ej;
+	__int128 l2;
+	int64_t linf;
 
-	mpz_init(qDivBy2);
-	mpz_init(bound);
-	for (size_t i = 0; i < params::poly_q::degree; i++) {
-		mpz_init2(coeffs[i], params::poly_q::bits_in_moduli_product() << 2);
-	}
-	mpz_fdiv_q_2exp(qDivBy2, params::poly_q::moduli_product(), 1);
-	mpz_set_str(bound, BOUND_D, 10);
+	blake3_hasher_init(&hasher);
+	blake3_hasher_update(&hasher, (const uint8_t *)label, sizeof(label) - 1);
+	blake3_hasher_update(&hasher, (const uint8_t *)sj.data(), bytes);
+	blake3_hasher_update(&hasher, (const uint8_t *)c.u.data(), bytes);
+	blake3_hasher_update(&hasher, (const uint8_t *)c.v.data(), bytes);
+	blake3_hasher_finalize(&hasher, seed, BLAKE3_OUT_LEN);
 
-	Ej = nfl::uniform();
-	Ej.poly2mpz(coeffs);
-	for (size_t i = 0; i < params::poly_q::degree; i++) {
-		util::center(coeffs[i], coeffs[i], params::poly_q::moduli_product(),
-				qDivBy2);
-		mpz_mod(coeffs[i], coeffs[i], bound);
-	}
-	Ej.mpz2poly(coeffs);
+	/* Neither the bytes the sampler holds from the stream before, nor the
+	 * PRF's after, may mix with the other. */
+	sample_z_flush();
+	nfl::fastrandombytes_seed_secret(seed);
+	do {
+		l2 = linf = 0;
+		bgv_sample_gauss(Ej, SIGMA_F, l2, linf);
+	} while (linf > B_E);
+	sample_z_flush();
+	nfl::fastrandombytes_reseed();
+	memset(seed, 0, sizeof(seed));
+
 	Ej_out = Ej;
 	Ej.ntt_pow_phi();
-	mj = sj * c.u;
-	tj = mj;
+	tj = sj * c.u;
 	for (size_t i = 0; i < PRIMEP; i++) {
 		tj = tj + Ej;
-	}
-
-	mpz_clear(qDivBy2);
-	mpz_clear(bound);
-	for (size_t i = 0; i < params::poly_q::degree; i++) {
-		mpz_clear(coeffs[i]);
 	}
 }
 
@@ -336,6 +344,30 @@ static void test() {
 		}
 		bgv_comb(_m, c1, t, PARTIES);
 		TEST_ASSERT(util::equal(m, _m), end);
+	} TEST_END;
+
+	TEST_BEGIN("BGV partial decryption is a function of share and ciphertext") {
+		params::poly_q t2, E1, E2;
+		int64_t linf = 0;
+
+		bgv_distdec_noise(t[0], E1, c1, s[0]);
+		bgv_distdec_noise(t2, E2, c1, s[0]);
+		TEST_ASSERT(util::equal(t[0], t2) && util::equal(E1, E2), end);
+		bgv_distdec_noise(t2, E2, c1, s[1]);
+		TEST_ASSERT(!util::equal(E1, E2), end);
+		bgv_encrypt(c2, pk, m);
+		bgv_distdec_noise(t2, E2, c2, s[0]);
+		TEST_ASSERT(!util::equal(E1, E2), end);
+		/* And within its bound. */
+		{
+			__int128 cf[DEGREE];
+
+			util::centred(cf, E1);
+			for (size_t i = 0; i < DEGREE; i++) {
+				linf = max(linf, (int64_t) (cf[i] < 0 ? -cf[i] : cf[i]));
+			}
+		}
+		TEST_ASSERT(linf <= B_E && linf > B_E / 64, end);
 	} TEST_END;
 
   end:

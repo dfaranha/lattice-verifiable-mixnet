@@ -19,7 +19,8 @@ static const __m128i ONE = {1, 0};
 namespace nfl {
 
 /* 0: to be keyed from the operating system on the next draw; 1: keyed from
- * it; -1: keyed by fastrandombytes_seed() with a caller's, public, seed. */
+ * it; -1: keyed by fastrandombytes_seed() with a caller's, public, seed; 2:
+ * keyed by fastrandombytes_seed_secret() with a caller's secret one. */
 static int init = 0;
 
 static inline void KEY_256_ASSIST_1(__m128i* temp1, __m128i * temp2)
@@ -94,6 +95,11 @@ void fastrandombytes_seed(const unsigned char *randomness)
 
 	iv = _mm_setzero_si128();
     init = -1;
+}
+
+void fastrandombytes_seed_secret(const unsigned char *s) {
+	fastrandombytes_seed(s);
+	init = 2;
 }
 
 void fastrandombytes_reseed() {

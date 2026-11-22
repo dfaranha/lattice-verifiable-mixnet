@@ -135,20 +135,22 @@ $(OBJ)/pibnd-short.o: src/pibnd.cpp $(STAMP) | $(OBJ)
 	$(CPP) $(CFLAGS) -DPIBND_SHORT -c $< -o $@
 
 # pibnd again, for the trustees' proofs of correct decryption: the same
-# commitment relation, its last row the drowning noise, bounded by BOUND_D.
+# commitment relation, its last row the flooding noise E_j, from D_{SIGMA_F}.
 $(OBJ)/pibnd-dec.o: src/pibnd.cpp $(STAMP) | $(OBJ)
 	$(CPP) $(CFLAGS) -DPIBND_DEC -c $< -o $@
 
 # BGV draws its key and randomness from the discrete Gaussian sampler of
-# src/sample_z_small.c, so whatever links bgv links that too.
+# src/sample_z_small.c, and keys the trustees' flooding noise with BLAKE3, so
+# whatever links bgv links those too.
 SAMPLERS = $(OBJ)/sample_z_small.o $(OBJ)/sample_z_large.o
 
-bdlop: src/bdlop.cpp $(OBJ)/bgv.o $(SAMPLERS) $(COMMON) $(STAMP)
+bdlop: src/bdlop.cpp $(OBJ)/bgv.o $(SAMPLERS) $(COMMON) $(BLAKE3) $(STAMP)
 	$(CPP) $(CFLAGS) -DMAIN src/bdlop.cpp $(OBJ)/bgv.o $(SAMPLERS) $(COMMON) \
-		-o $@ $(LIBS)
+		$(BLAKE3) -o $@ $(LIBS)
 
-bgv: src/bgv.cpp $(SAMPLERS) $(COMMON) $(STAMP)
-	$(CPP) $(CFLAGS) -DMAIN src/bgv.cpp $(SAMPLERS) $(COMMON) -o $@ $(LIBS)
+bgv: src/bgv.cpp $(SAMPLERS) $(COMMON) $(BLAKE3) $(STAMP)
+	$(CPP) $(CFLAGS) -DMAIN src/bgv.cpp $(SAMPLERS) $(COMMON) $(BLAKE3) \
+		-o $@ $(LIBS)
 
 shuffle: src/shuffle.cpp $(OBJ)/bdlop.o $(OBJ)/pismall-const.o \
 		$(OBJ)/pibnd-short.o $(OBJ)/sample_z_small.o $(OBJ)/sample_z_large.o \

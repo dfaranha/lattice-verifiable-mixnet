@@ -66,9 +66,9 @@ void pibnd_short_clear(void);
 
 /**
  * The same proof for the trustees' decryption, from a second build of
- * src/pibnd.cpp (PIBND_DEC): the n = MSGS commitments P[i] to the drowning
- * noise E_i of a trustee's partial decryptions open, under ternary randomness,
- * to messages of infinity norm at most BOUND_D. It is the relaxed Pi_BND of
+ * src/pibnd.cpp (PIBND_DEC): the n = MSGS commitments P[i] to the flooding
+ * noise E_i of a trustee's partial decryptions, drawn from D_{SIGMA_F}, open
+ * under ternary randomness to short messages. It is the relaxed Pi_BND of
  * Pi_DDec in the paper; its slack, pibnd_dec_bound(), is what q is sized
  * against (SOUNDNESS.md section 8). The arguments are those of the functions
  * above, with sigma the E_i in the coefficient domain.

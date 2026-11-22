@@ -169,6 +169,12 @@ static inline void sampler_bytes(unsigned char *out, size_t n)
 	sampler_pos += n;
 }
 
+void sample_z_flush(void)
+{
+	memset(sampler_buf, 0, SAMPLER_BUF);
+	sampler_pos = SAMPLER_BUF;
+}
+
 /* New COSAC sampler.
  * This is the sampling algorithm from:
  * Shuo Sun, Yongbin Zhou, Yunfeng Ji, Rui Zhang, & Yang Tao. (2021). Generic, Efficient and Isochronous Gaussian Sampling over the Integers.

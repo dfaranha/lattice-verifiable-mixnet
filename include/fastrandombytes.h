@@ -18,6 +18,10 @@ void fastrandombytes_reseed();
 /* Whether the stream is keyed with a caller's seed, so public: samplers of
  * secrets check it and refuse. */
 int fastrandombytes_is_public();
+/* Key the global stream with s, a secret: what it draws then is a PRF of s,
+ * for samples that must be the same each time they are drawn from the same
+ * secret. Until fastrandombytes_reseed() nothing else should draw from it. */
+void fastrandombytes_seed_secret(const unsigned char *s);
 void fastrandombytes(unsigned char *r, unsigned long long rlen);
 }
 

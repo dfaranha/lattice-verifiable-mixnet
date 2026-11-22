@@ -89,8 +89,9 @@ trustees, and runs every proof of the paper's protocol:
   the commitments to the re-encryptions, and the server publishes the
   re-encryptions permuted with a proof of shuffle over those;
 - each trustee publishes its partial decryption `t_ij = s_j u_i + p E_ij` of
-  every ciphertext of the last list, a commitment to each drowning noise
-  `E_ij`, a linear proof per ciphertext that the openings of `[[s_j]]` and
+  every ciphertext of the last list, with Gaussian flooding noise `E_ij` (a
+  PRF of the ciphertext under the trustee's share, so a ciphertext decrypted
+  twice gives the same share), a commitment to each `E_ij`, a linear proof per ciphertext that the openings of `[[s_j]]` and
   `[[E_ij]]` satisfy that equation, and one amortized `\Pi_BND` that every
   `E_ij` is bounded (`pibnd_dec_*` in `include/pibnd.h`): `\Pi_DDec` of the
   paper. The shares are combined and tallied once every proof has been checked.
