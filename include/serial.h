@@ -214,11 +214,10 @@ static inline int64_t get_rice(bits & b, int k) {
 	return unzigzag(u);
 }
 
-/** Write a uniform ring element: every coefficient, in the 88 bits of q. */
+/** Write a uniform ring element: every coefficient, in the Q_BITS bits of q. */
 static inline void put_uniform(bits & b, const params::poly_q & p) {
 	for (size_t i = 0; i < params::poly_q::degree; i++) {
-		b.put((uint64_t) (p(0, i) >> 64), 24);
-		b.put((uint64_t) p(0, i), 64);
+		b.put(p(0, i), zq::Q_BITS);
 	}
 }
 
@@ -226,8 +225,7 @@ static inline void get_uniform(bits & b, params::poly_q & p) {
 	const zq::u128 q = params::poly_q::get_modulus(0);
 
 	for (size_t i = 0; i < params::poly_q::degree; i++) {
-		zq::u128 hi = b.get(24);
-		zq::u128 v = (hi << 64) | b.get(64);
+		zq::u128 v = b.get(zq::Q_BITS);
 		if (v >= q) {
 			b.bad = true;
 			v = 0;

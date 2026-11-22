@@ -5,19 +5,23 @@
  * part of NFLlib's poly that this code uses.
  *
  * NFLlib keeps a ring element as residues modulo word-sized primes, so the
- * 88-bit modulus the mix-net needs was a product of two 44-bit primes, and
- * R_q split into components whose challenges and openings could disagree (see
+ * modulus the mix-net needed was a product of two 44-bit primes, and R_q split
+ * into components whose challenges and openings could disagree (see
  * SOUNDNESS.md). Here q is one prime,
  *
- *   q = 2^88 - 25 * 2^16 + 1 = 309485009821345068723142657,
+ *   q = 1428664771320348673 = 2^60.31,
  *
- * with q = 1 mod 2^16, so that R_q has a negacyclic NTT for every degree up to
- * 2^15. A coefficient is one value below q in an unsigned __int128, 16 bytes,
- * the same size as NFLlib's two 64-bit residues, so the hashes that absorb an
- * element as 16 * N bytes keep absorbing all of it.
+ * which scripts/flooding_params.py sizes from the slack of the trustees'
+ * Pi_BND once their noise is Gaussian flooding rather than 2^40 drowning; it
+ * replaced 2^88 - 25 2^16 + 1. q = 1 mod 2^17, so R_q has a negacyclic NTT for
+ * every degree up to 2^16, and 5 is a non-residue. A coefficient is one value
+ * below q in a uint64_t, 8 bytes, so a ring element is 32 KiB, and the hashes
+ * absorb it as POLY_BYTES (include/common.h).
  *
- * Multiplication splits each operand into 64 and 24 bits and folds the 176-bit
- * product with 2^88 = 25 * 2^16 - 1 (mod q), twice; no division.
+ * q < 2^61, so a sum of two values does not wrap and the product of two is
+ * below 2^122: multiplication reduces that with Barrett's mu = 2^122 / q, and
+ * the NTT multiplies by its fixed twiddles with Shoup's precomputed quotients.
+ * No division.
  *
  * As in NFLlib, every operation is coefficient-wise, so * is the ring product
  * only in the NTT domain, and the samplers fill the coefficient domain.
@@ -42,52 +46,63 @@ namespace zq {
 
 typedef unsigned __int128 u128;
 
-/* The modulus and its folding constant: 2^88 = C mod q. */
-static constexpr u128 MODULUS = ((u128) 1 << 88) - ((u128) 25 << 16) + 1;
-static constexpr u128 C = ((u128) 25 << 16) - 1;
-static constexpr u128 MASK88 = ((u128) 1 << 88) - 1;
+/* The modulus, as a word and, for the code that compares and casts against it
+ * in 128 bits, as a u128 of the same value. */
+static constexpr uint64_t Q = 1428664771320348673ULL;
+static constexpr u128 MODULUS = Q;
+/* floor(log2(q)) and the bits a value takes. */
+static constexpr int Q_LOG2 = 60;
+static constexpr int Q_BITS = 61;
+static_assert(((uint64_t) 1 << Q_LOG2) <= Q && Q < ((uint64_t) 1 << Q_BITS),
+		"Q_LOG2 and Q_BITS are q's");
+/* Barrett's constant: floor(2^122 / q), below 2^62. */
+static constexpr uint64_t MU = (uint64_t) ((((u128) 1) << 122) / Q);
 
 /* Branch-free: on random data a branch here is mispredicted half the time,
- * which costs more than the arithmetic. r < 2^127 unless it wrapped. */
-static inline u128 csub(u128 r) {
-	r -= MODULUS;
-	return r + (MODULUS & -(r >> 127));
+ * which costs more than the arithmetic. r < 2^63 unless it wrapped. */
+static inline uint64_t csub(uint64_t r) {
+	r -= Q;
+	return r + (Q & -(r >> 63));
 }
 
-static inline u128 add(u128 a, u128 b) {
+static inline uint64_t add(uint64_t a, uint64_t b) {
 	return csub(a + b);
 }
 
-static inline u128 sub(u128 a, u128 b) {
-	u128 r = a - b;
-	return r + (MODULUS & -(r >> 127));
+static inline uint64_t sub(uint64_t a, uint64_t b) {
+	uint64_t r = a - b;
+	return r + (Q & -(r >> 63));
 }
 
-static inline u128 neg(u128 a) {
+static inline uint64_t neg(uint64_t a) {
 	return sub(0, a);
 }
 
-/* x mod q for x = hi 2^88 + lo with hi < 2^88 and lo < 2^88. */
-static inline u128 fold(u128 hi, u128 lo) {
-	u128 y = hi * C + lo;					/* < 2^110 */
-	y = (y >> 88) * C + (y & MASK88);		/* < 2^88 + 2^44 < 2 q */
-	return csub(y);
+/* x mod q for x < 2^122: Barrett with k = 61, which leaves x - floor(x / q) q
+ * off by at most 2q. */
+static inline uint64_t reduce(u128 x) {
+	const uint64_t qh = (uint64_t) ((((u128) (uint64_t) (x >> 60)) * MU) >> 62);
+	return csub(csub((uint64_t) x - qh * Q));
 }
 
-static inline u128 mul(u128 a, u128 b) {
-	const uint64_t a0 = (uint64_t) a, a1 = (uint64_t) (a >> 64);
-	const uint64_t b0 = (uint64_t) b, b1 = (uint64_t) (b >> 64);
-	const u128 p00 = (u128) a0 * b0;
-	const u128 mid = (u128) a0 * b1 + (u128) a1 * b0 + (p00 >> 64);
-	const u128 top = (u128) a1 * b1 + (mid >> 64);			/* < 2^49 */
-	const uint64_t w0 = (uint64_t) p00, w1 = (uint64_t) mid, w2 = (uint64_t) top;
-	const u128 lo = (u128) w0 | ((u128) (w1 & ((1ULL << 24) - 1)) << 64);
-	const u128 hi = (u128) (w1 >> 24) | ((u128) w2 << 40);
-	return fold(hi, lo);
+static inline uint64_t mul(uint64_t a, uint64_t b) {
+	return reduce((u128) a * b);
 }
 
-static inline u128 pow(u128 a, u128 e) {
-	u128 r = 1;
+/* w' = floor(w 2^64 / q), for multiplying by the fixed w with mul_shoup. */
+static inline uint64_t shoup(uint64_t w) {
+	return (uint64_t) (((u128) w << 64) / Q);
+}
+
+/* a w mod q, for a < 2^64 and w < q with w' = shoup(w). */
+static inline uint64_t mul_shoup(uint64_t a, uint64_t w, uint64_t wp) {
+	const uint64_t h = (uint64_t) (((u128) a * wp) >> 64);
+	return csub(a * w - h * Q);
+}
+
+static inline uint64_t pow(uint64_t a, u128 e) {
+	uint64_t r = 1;
+	a %= Q;
 	while (e) {
 		if (e & 1) {
 			r = mul(r, a);
@@ -99,8 +114,8 @@ static inline u128 pow(u128 a, u128 e) {
 }
 
 /* a^-1 mod q, for a != 0. */
-static inline u128 inv(u128 a) {
-	return pow(a, MODULUS - 2);
+static inline uint64_t inv(uint64_t a) {
+	return pow(a, Q - 2);
 }
 
 /* q as an mpz, set once. */
@@ -108,9 +123,7 @@ static inline const mpz_t &modulus_mpz() {
 	struct holder {
 		mpz_t q;
 		holder() {
-			mpz_init(q);
-			mpz_import(q, 2, -1, sizeof(uint64_t), 0, 0, (const uint64_t[]) {
-					(uint64_t) MODULUS, (uint64_t) (MODULUS >> 64)});
+			mpz_init_set_ui(q, Q);
 		}
 	};
 	static holder h;
@@ -118,10 +131,11 @@ static inline const mpz_t &modulus_mpz() {
 }
 
 /* The tables of the negacyclic NTT of degree N: psi a primitive 2N-th root,
- * its powers in bit-reversed order, and those of its inverse. */
+ * its powers in bit-reversed order and those of its inverse, each with its
+ * Shoup quotient. */
 template <size_t D> struct ntt_tables {
-	std::vector<u128> fwd, bwd;
-	u128 ninv;
+	std::vector<uint64_t> fwd, fwdp, bwd, bwdp;
+	uint64_t ninv, ninvp;
 
 	static const ntt_tables &get() {
 		static ntt_tables t;
@@ -129,15 +143,15 @@ template <size_t D> struct ntt_tables {
 	}
 
   private:
-	ntt_tables() : fwd(D), bwd(D) {
-		static_assert((D & (D - 1)) == 0 && D >= 2 && D <= (1 << 15),
+	ntt_tables() : fwd(D), fwdp(D), bwd(D), bwdp(D) {
+		static_assert((D & (D - 1)) == 0 && D >= 2 && (Q - 1) % (2 * D) == 0,
 				"a power of two the NTT supports");
 		/* A quadratic non-residue g gives psi = g^((q-1)/2N) of order 2N. */
-		u128 g = 2;
-		while (pow(g, (MODULUS - 1) / 2) != MODULUS - 1) {
+		uint64_t g = 2;
+		while (pow(g, (Q - 1) / 2) != Q - 1) {
 			g++;
 		}
-		const u128 psi = pow(g, (MODULUS - 1) / (2 * D)), psiinv = inv(psi);
+		const uint64_t psi = pow(g, (Q - 1) / (2 * D)), psiinv = inv(psi);
 		unsigned logn = 0;
 		while (((size_t) 1 << logn) < D) {
 			logn++;
@@ -148,9 +162,12 @@ template <size_t D> struct ntt_tables {
 				r |= ((i >> b) & 1) << (logn - 1 - b);
 			}
 			fwd[i] = pow(psi, r);
+			fwdp[i] = shoup(fwd[i]);
 			bwd[i] = pow(psiinv, r);
+			bwdp[i] = shoup(bwd[i]);
 		}
-		ninv = zq::inv((u128) D);
+		ninv = zq::inv((uint64_t) D);
+		ninvp = shoup(ninv);
 	}
 };
 
@@ -158,7 +175,7 @@ template <size_t D> struct ntt_tables {
  * NFLlib, so that the code that names them is unchanged. */
 template <size_t Degree> class poly {
   public:
-	typedef u128 value_type;
+	typedef uint64_t value_type;
 	static constexpr size_t degree = Degree;
 	static constexpr size_t nmoduli = 1;
 
@@ -168,9 +185,12 @@ template <size_t Degree> class poly {
 	/* The constant v (coefficient 0), as NFLlib's poly(v). */
 	poly(value_type v) {
 		std::memset(_data, 0, sizeof(_data));
-		_data[0] = v % MODULUS;
+		_data[0] = v % Q;
 	}
-	poly(int v) : poly(v < 0 ? neg((u128) (-(int64_t) v) % MODULUS) : (u128) v) {}
+	/* Values are reduced, so a u128, as the code that computes in 128 bits
+	 * passes, is taken mod q too. */
+	poly(u128 v) : poly((value_type) (v % Q)) {}
+	poly(int v) : poly(v < 0 ? neg((uint64_t) (-(int64_t) v) % Q) : (uint64_t) v) {}
 	poly(nfl::uniform const &m) {
 		set(m);
 	}
@@ -187,6 +207,9 @@ template <size_t Degree> class poly {
 		return *this = poly(v);
 	}
 	poly &operator=(value_type v) {
+		return *this = poly(v);
+	}
+	poly &operator=(u128 v) {
 		return *this = poly(v);
 	}
 	poly &operator=(nfl::uniform const &m) {
@@ -209,7 +232,7 @@ template <size_t Degree> class poly {
 		return modulus_mpz();
 	}
 	static constexpr size_t bits_in_moduli_product() {
-		return 88;
+		return Q_BITS;
 	}
 
 	value_type &operator()(size_t, size_t i) {
@@ -237,9 +260,9 @@ template <size_t Degree> class poly {
 		return _data + Degree;
 	}
 
-	/* Uniform in [0, q), by rejection on 88-bit words. */
+	/* Uniform in [0, q), by rejection on 61-bit words, of which q is 0.62. */
 	void set(nfl::uniform const &) {
-		u128 buf[64];
+		uint64_t buf[64];
 		size_t i = 0, k = 64;
 
 		while (i < Degree) {
@@ -247,8 +270,8 @@ template <size_t Degree> class poly {
 				nfl::fastrandombytes((unsigned char *) buf, sizeof(buf));
 				k = 0;
 			}
-			u128 x = buf[k++] & MASK88;
-			if (x < MODULUS) {
+			uint64_t x = buf[k++] & (((uint64_t) 1 << Q_BITS) - 1);
+			if (x < Q) {
 				_data[i++] = x;
 			}
 		}
@@ -260,7 +283,7 @@ template <size_t Degree> class poly {
 
 		nfl::fastrandombytes(rnd, sizeof(rnd));
 		for (size_t i = 0; i < Degree; i++) {
-			_data[i] = rnd[i] <= m.rho ? ((rnd[i] & 2) ? MODULUS - 1 : 1) : 0;
+			_data[i] = rnd[i] <= m.rho ? ((rnd[i] & 2) ? Q - 1 : 1) : 0;
 		}
 	}
 
@@ -296,7 +319,7 @@ template <size_t Degree> class poly {
 		nfl::fastrandombytes((unsigned char *) rnd.data(),
 				rnd.size() * sizeof(size_t));
 		for (size_t j = 0; j < hit.size(); j++) {
-			_data[hit[j]] = (rnd[j] & 2) ? 1 : MODULUS - 1;
+			_data[hit[j]] = (rnd[j] & 2) ? 1 : Q - 1;
 		}
 	}
 
@@ -307,9 +330,10 @@ template <size_t Degree> class poly {
 		size_t k = 1;
 		for (size_t len = Degree / 2; len >= 1; len >>= 1) {
 			for (size_t start = 0; start < Degree; start += 2 * len) {
-				const u128 z = t.fwd[k++];
+				const uint64_t z = t.fwd[k], zp = t.fwdp[k];
+				k++;
 				for (size_t j = start; j < start + len; j++) {
-					const u128 u = _data[j], v = mul(z, _data[j + len]);
+					const uint64_t u = _data[j], v = mul_shoup(_data[j + len], z, zp);
 					_data[j] = add(u, v);
 					_data[j + len] = sub(u, v);
 				}
@@ -323,38 +347,32 @@ template <size_t Degree> class poly {
 			/* Undo the forward butterflies of this level, block by block. */
 			size_t k = Degree / (2 * len);
 			for (size_t start = 0; start < Degree; start += 2 * len) {
-				const u128 z = t.bwd[k++];
+				const uint64_t z = t.bwd[k], zp = t.bwdp[k];
+				k++;
 				for (size_t j = start; j < start + len; j++) {
-					const u128 u = _data[j], v = _data[j + len];
+					const uint64_t u = _data[j], v = _data[j + len];
 					_data[j] = add(u, v);
-					_data[j + len] = mul(z, sub(u, v));
+					_data[j + len] = mul_shoup(sub(u, v), z, zp);
 				}
 			}
 		}
 		for (size_t j = 0; j < Degree; j++) {
-			_data[j] = mul(_data[j], t.ninv);
+			_data[j] = mul_shoup(_data[j], t.ninv, t.ninvp);
 		}
 	}
 
 	/* The coefficients as integers in [0, q) (or values, in the NTT domain). */
 	template <class A> void poly2mpz(A &out) const {
 		for (size_t i = 0; i < Degree; i++) {
-			const uint64_t w[2] = { (uint64_t) _data[i], (uint64_t) (_data[i] >> 64) };
-			mpz_import(out[i], 2, -1, sizeof(uint64_t), 0, 0, w);
+			mpz_set_ui(out[i], _data[i]);
 		}
 	}
 
 	/* From integers, reduced mod q (negative ones too). */
 	template <class A> void mpz2poly(A const &in) {
-		mpz_t r;
-		mpz_init(r);
 		for (size_t i = 0; i < Degree; i++) {
-			uint64_t w[2] = { 0, 0 };
-			mpz_mod(r, in[i], modulus_mpz());
-			mpz_export(w, nullptr, -1, sizeof(uint64_t), 0, 0, r);
-			_data[i] = (u128) w[0] | ((u128) w[1] << 64);
+			_data[i] = mpz_fdiv_ui(in[i], Q);
 		}
-		mpz_clear(r);
 	}
 
 	poly &operator+=(poly const &b) {

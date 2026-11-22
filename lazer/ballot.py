@@ -2,7 +2,7 @@ from math import sqrt
 vname = "lvm_ballot"
 # The voter's proof of a well-formed ballot (src/ballot_proof.c), for LaZer's
 # lin-codegen.sage, stated over LaZer's own ring R_64 = Z_q[Y]/(Y^64 + 1), q the
-# BGV modulus (the prime 2^88 - 25 2^16 + 1). R_q of degree 4096 is
+# BGV modulus (the prime 1428664771320348673 = 2^60.31). R_q of degree 4096 is
 # R_64[X]/(X^64 - Y), an element a being sum_k X^k a_k(Y); a vote for candidate
 # j is X^(64 j) = Y^j, in piece 0 alone. With p = 2 and witness
 # w = (r_0..r_63, e1_0..e1_63, e2_0..e2_63, m, m', u'):
@@ -18,7 +18,7 @@ vname = "lvm_ballot"
 # j < NCAND, and -Y^(j - NCAND), not binary, when j >= NCAND. NCAND is a
 # coefficient of A, set at run time; the parameters here do not depend on it.
 deg   = 64
-mod   = 309485009821345068723142657
+mod   = 1428664771320348673
 dim   = (130, 195)
 wpart = [list(range(192)), [192, 193], [194]]
 # (r, e1, e2) is drawn from D_sigma, sigma = SIGMA_R = 4.7792, and drawn again

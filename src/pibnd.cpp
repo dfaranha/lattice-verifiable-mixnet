@@ -195,19 +195,19 @@ static void pibnd_hash(uint8_t h[BLAKE3_OUT_LEN], params::poly_q A[R][V],
 	for (size_t i = 0; i < R; i++) {
 		for (int j = 0; j < V; j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)A[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 	for (size_t i = 0; i < TAU; i++) {
 		for (int j = 0; j < V; j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)t[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 	for (size_t i = 0; i < R; i++) {
 		for (int j = 0; j < NTI; j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)W[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 

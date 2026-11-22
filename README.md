@@ -21,10 +21,13 @@ equality the verifier checked was NFLlib's element-wise `operator==`, true as
 soon as the two sides agree in one of the 8192 NTT slots — was fixed on `main`
 and is inherited here.
 
-**This is the `single-prime` branch**: `q` is the prime
-`2^88 - 25 * 2^16 + 1` rather than the product of two 44-bit NFLlib primes,
-and [SOUNDNESS.md](SOUNDNESS.md) section 0 says what that changes. NFLlib cannot
-hold an 88-bit prime, so `include/zq.hpp` replaces it, with one 128-bit word a
+**This is the `flooding` branch**, off `full-protocol`: the trustees' 2^40
+noise drowning is replaced by Gaussian flooding analysed with adaptive
+Hint-MLWE, sized by `scripts/flooding_params.py` for 200,000 ballots, and `q`
+is the prime `1428664771320348673` (2^60.31) that this allows, rather than the
+88-bit prime `2^88 - 25 * 2^16 + 1` of the `single-prime` branch or the product
+of two 44-bit NFLlib primes; [SOUNDNESS.md](SOUNDNESS.md) section 0 says what a
+single prime changes. `include/zq.hpp` replaces NFLlib, with one 64-bit word a
 coefficient, and the plaintext ring is a `zq` polynomial as well: this branch no
 longer depends on NFLlib. What it kept of it is the sampler tags (`include/nfl.hpp`)
 and the AES-256-CTR generator (`src/fastrandombytes.cpp`).
@@ -39,22 +42,25 @@ the messages is rejected, since the result is not a constant. With a composite
 `q` a second sub-proof, `\Pi_BND`, had to bound the norm of the openings as
 well; it is kept as `CONFIG=-DSHUFFLE_PIBND=1`.
 
-One pass of the product argument is worth `MSGS / q`, about `2^-77` at
-`MSGS = 1000`, so it is run twice with challenges bound across the passes. The
+One pass of the product argument is worth `MSGS / q`, about `2^-50` at
+`MSGS = 1000`, so it is run three times with challenges bound across the passes. The
 same two passes cover the compression of the `SIZE` components of each message
 by a vector `rho`, which is hashed from the commitments and the output
 components and drawn afresh in each pass. The linear proof's challenges are
 sparse ternary differences, and nothing proves those invertible in a ring that
 splits all the way, as an NTT needs; each is taken to be worth about `1 / q`,
-which no known zero divisor contradicts, and the proof is repeated twice against
-challenges bound to each other.
+which no known zero divisor contradicts, and the proof is repeated three times
+against challenges bound to each other.
 
-**The modulus is 88 bits rather than the paper's 78**, because the slack bound
-feeding the distributed-decryption budget drops a factor that the amortized
-proof's own correctness analysis requires. The lattice estimator puts the BGV
-instance at `2^158` there and the commitment's hiding at `2^156`, against
-`2^180` for the former at the paper's modulus, so the ring degree stays at
-4096. Binding turns out to need no assumption at all at these dimensions: no
+**The modulus is 61 bits rather than the paper's 78**. With 2^40 drowning
+it had to be 88, because the slack bound feeding the distributed-decryption
+budget drops a factor that the amortized proof's own correctness analysis
+requires; with Gaussian flooding that slack is `2^56.31` and decryption is
+correct below `q / 2 = 2^59.31`. `scripts/flooding_params.py` puts every RLWE
+instance, including the key and randomness after the trustees' hints, at 227
+bits or more core-SVP and the commitment's hiding at 204, so the ring degree
+stays at 4096. `\Pi_SMALL` draws its challenges from the quartic extension of
+`Z_q` (`AEX_DEG = 4`), since the quadratic one gives only `2^-106.5`. Binding turns out to need no assumption at all at these dimensions: no
 two openings that short can differ. See [SOUNDNESS.md](SOUNDNESS.md) section 9.
 
 **Read [SOUNDNESS.md](SOUNDNESS.md) before relying on any of this**, starting
@@ -111,10 +117,9 @@ transcript written by `shuffle_prove_bytes` and checked by
 challenge itself and reads the output messages from the published list); and
 each trustee's shares, noise commitments, linear proofs and `\Pi_BND`. The
 next server takes the list as read and the shares are combined as read.
-Uniform elements are written at the 88 bits of q, the responses Golomb-Rice
-coded about their width (in 128 bits, so that `\Pi_BND`'s row for the
-decryption noise, about 2^74 wide, is carried exactly), the opened columns of
-`\Pi_SMALL` at 88 bits a symbol rather than the 16 bytes each is held in; the
+Uniform elements are written at the 61 bits of q, the responses Golomb-Rice
+coded about their width (in up to 128 bits), the opened columns of
+`\Pi_SMALL` at 61 bits a symbol rather than the 16 bytes each is held in; the
 column indices are drawn again by the verifier rather than sent
 (`include/serial.h`, `pismall_*_write` and `_read`, `pibnd_dec_write` and
 `_read`). The program prints the measured size of each part: per ballot for
@@ -146,19 +151,20 @@ elements, not 384. It is bound to the election and the voter, so it cannot be
 copied to another voter's ballot. `lazer/ballot.py` describes it, and
 `lazer/ballot.h` is generated from it, from `third_party/lazer/scripts`, with
 `sage lin-codegen.sage ../../../lazer/ballot.py > ../../../lazer/ballot.h`, for
-a 121-bit proof modulus. LaZer's default target, a root Hermite factor of
+a 93-bit proof modulus. LaZer's default target, a root Hermite factor of
 1.0044, is about 102 bits core-SVP under the lattice-estimator, so the file asks
-for 1.0036: MLWE 136.1 and MSIS 135.5 bits (`LWE.estimate.rough`, `SIS.lattice`
+for 1.0036: MLWE 136.4 and MSIS 137.2 bits (`LWE.estimate.rough`, `SIS.lattice`
 with `RC.ADPS16`), knowledge error 2^-127. The randomness (r, e1, e2) is a
 discrete Gaussian (`SIGMA_R` in `include/common.h`), so the proof shows
 ||(r, e1, e2)|| <= 680.2 where ternary randomness needed 94.1; it is about
-69.5 KB.
+63.5 KB.
 
 ### Memory requirements
 
-A `params::poly_q` occupies 64 KiB, and the proofs are dimensioned by parameters in the thousands, so some of these binaries are very memory-hungry. The large matrices are allocated on the heap at start-up rather than placed on the stack or in static storage: they are far too big for a stack frame, and keeping them out of static storage means the binaries build with the default code model and that AddressSanitizer can bounds-check them.
+A `params::poly_q` occupies 32 KiB, and the proofs are dimensioned by parameters in the thousands, so some of these binaries are very memory-hungry. The large matrices are allocated on the heap at start-up rather than placed on the stack or in static storage: they are far too big for a stack frame, and keeping them out of static storage means the binaries build with the default code model and that AddressSanitizer can bounds-check them.
 
-Peak resident memory at the parameters currently in the sources. Every buffer here is linear in its size parameter, so these come from measuring small instances and extrapolating; the `pibnd` formula reproduces a measured `TAU = 32, NTI = 16` run to within 0.3%.
+Peak resident memory, measured at the 88-bit q, whose ring elements were twice
+the size; not yet measured again. Every buffer here is linear in its size parameter, so these come from measuring small instances and extrapolating; the `pibnd` formula reproduces a measured `TAU = 32, NTI = 16` run to within 0.3%.
 
 | binary    | peak resident memory | grows by |
 | --------- | -------------------- | -------- |

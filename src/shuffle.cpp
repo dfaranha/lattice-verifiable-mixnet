@@ -122,8 +122,8 @@ static_assert((zq::u128) MSGS < zq::MODULUS,
  * The challenges are uniform over R_q, which in a ring this split has to be
  * analysed slot by slot: if the identity fails in some slot, the check passes
  * only if the challenge hits a root of a degree-MSGS polynomial in that slot.
- * That is about 2^-77 at MSGS = 1000. With two 44-bit primes it was 2^-34, the
- * smaller prime's; now it is still short of the LEVEL bits the parameters are
+ * That is about 2^-50 at MSGS = 1000 (2^-77 at the 88-bit q it replaced, 2^-34
+ * with two 44-bit primes): short of the LEVEL bits the parameters are
  * otherwise chosen for, so the argument is repeated with independent
  * challenges and the verifier requires every pass.
  *
@@ -139,9 +139,7 @@ static constexpr int shuffle_ilog2(unsigned long long x) {
 /* floor(log2(q)). A challenge is a uniform element of R_q and the ring is
  * fully split into N copies of Z_q, so what a false statement needs is a
  * challenge vanishing in one slot, which is 1 / q. */
-static constexpr int Q_LOG2 = 87;
-static_assert(((zq::u128) 1 << Q_LOG2) <= zq::MODULUS && zq::MODULUS < ((zq::u128) 1 << (Q_LOG2 + 1)),
-		"Q_LOG2 is floor(log2(q))");
+static constexpr int Q_LOG2 = zq::Q_LOG2;
 
 /* Bits gained per pass, floor(log2(q)) - ceil(log2(MSGS)). */
 static constexpr int SHUFFLE_BITS =
@@ -163,7 +161,8 @@ static constexpr int SHUFFLE_REPS = (LEVEL + SHUFFLE_BITS - 1) / SHUFFLE_BITS;
  * multiply where those of the pass do not. See section 8.1. */
 static constexpr int LIN_REPS = (LEVEL + Q_LOG2 - 1) / Q_LOG2;
 static_assert(LIN_REPS > 1, "one linear proof cannot reach LEVEL on its own");
-static_assert(SHUFFLE_REPS == 2 && LIN_REPS == 2, "two of each at q = 2^88 - 25 2^16 + 1");
+static_assert(MSGS > 2048 || (SHUFFLE_REPS == 3 && LIN_REPS == 3),
+		"three of each at the 61-bit q and up to 2048 ballots");
 
 /* A params::poly_q is 64 KiB, so anything dimensioned by MSGS is far too large
  * to be a local variable: at MSGS = 1000 the buffers below add up to several
@@ -316,43 +315,43 @@ static void lin_hash(uint8_t hash[BLAKE3_OUT_LEN], comkey_t & key,
 	for (size_t i = 0; i < HEIGHT; i++) {
 		for (int j = 0; j < WIDTH - HEIGHT; j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)key.A1[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 	for (size_t j = 0; j < WIDTH; j++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)key.A2[0][j].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		blake3_hasher_update(&hasher, (const uint8_t *)pkey.A2[0][j].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 	}
 
 	/* Hash the coefficients of the linear relation. */
 	for (size_t i = 0; i < 3; i++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)coef[i].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 	}
 
-	blake3_hasher_update(&hasher, (const uint8_t *)x.c1.data(), 16 * DEGREE);
-	blake3_hasher_update(&hasher, (const uint8_t *)p.c1.data(), 16 * DEGREE);
-	blake3_hasher_update(&hasher, (const uint8_t *)y.c1.data(), 16 * DEGREE);
+	blake3_hasher_update(&hasher, (const uint8_t *)x.c1.data(), POLY_BYTES);
+	blake3_hasher_update(&hasher, (const uint8_t *)p.c1.data(), POLY_BYTES);
+	blake3_hasher_update(&hasher, (const uint8_t *)y.c1.data(), POLY_BYTES);
 	/* All three commitments must have the same number of components, otherwise
 	 * hashing y.c2 with x.c2's length reads past the end of y.c2. */
 	assert(x.c2.size() == y.c2.size());
 	assert(x.c2.size() == p.c2.size());
 	for (size_t i = 0; i < x.c2.size(); i++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)x.c2[i].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		blake3_hasher_update(&hasher, (const uint8_t *)p.c2[i].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		blake3_hasher_update(&hasher, (const uint8_t *)y.c2[i].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 	}
 
 	for (int j = 0; j < LIN_REPS; j++) {
-		blake3_hasher_update(&hasher, (const uint8_t *)u[j].data(), 16 * DEGREE);
-		blake3_hasher_update(&hasher, (const uint8_t *)t[j].data(), 16 * DEGREE);
-		blake3_hasher_update(&hasher, (const uint8_t *)tp[j].data(), 16 * DEGREE);
-		blake3_hasher_update(&hasher, (const uint8_t *)_t[j].data(), 16 * DEGREE);
+		blake3_hasher_update(&hasher, (const uint8_t *)u[j].data(), POLY_BYTES);
+		blake3_hasher_update(&hasher, (const uint8_t *)t[j].data(), POLY_BYTES);
+		blake3_hasher_update(&hasher, (const uint8_t *)tp[j].data(), POLY_BYTES);
+		blake3_hasher_update(&hasher, (const uint8_t *)_t[j].data(), POLY_BYTES);
 	}
 
 	blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
@@ -386,8 +385,8 @@ static int poly_inverse(params::poly_q & inv, const params::poly_q & p) {
 	 * their product, and a pass back that peels off one slot at a time. Three
 	 * multiplications a slot and one exponentiation. Each slot of p is read
 	 * before inv's is written, so the two may alias. */
-	static zq::u128 pre[params::poly_q::degree];
-	zq::u128 acc = 1, r;
+	static uint64_t pre[params::poly_q::degree];
+	uint64_t acc = 1, r;
 
 	for (size_t i = 0; i < params::poly_q::degree; i++) {
 		pre[i] = acc;
@@ -395,7 +394,7 @@ static int poly_inverse(params::poly_q & inv, const params::poly_q & p) {
 	}
 	r = zq::inv(acc);
 	for (size_t i = params::poly_q::degree; i-- > 0;) {
-		const zq::u128 pi = p(0, i);
+		const uint64_t pi = p(0, i);
 
 		inv(0, i) = zq::mul(r, pre[i]);
 		r = zq::mul(r, pi);
@@ -676,14 +675,14 @@ static void shuffle_rho_hash(params::poly_q rho[SIZE], commit_t c[MSGS],
 	blake3_hasher_update(&hasher, &sep, 1);
 	for (int i = 0; i < MSGS; i++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)c[i].c1.data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		for (size_t j = 0; j < c[i].c2.size(); j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)c[i].c2[j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 		for (size_t j = 0; j < _m[i].size(); j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)_m[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 	blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
@@ -711,24 +710,24 @@ static void shuffle_chal_hash(params::poly_q & tau, params::poly_q & mu,
 
 	for (int i = 0; i < MSGS; i++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)_ms[i].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		blake3_hasher_update(&hasher, (const uint8_t *)c[i].c1.data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		blake3_hasher_update(&hasher, (const uint8_t *)p[i].c1.data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		for (size_t j = 0; j < c[i].c2.size(); j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)c[i].c2[j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 		for (size_t j = 0; j < p[i].c2.size(); j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)p[i].c2[j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 
 	for (int i = 0; i < SIZE; i++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)rho[i].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 	}
 	blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
 
@@ -756,39 +755,39 @@ static void shuffle_beta_hash(params::poly_q beta[SHUFFLE_REPS],
 
 	for (int i = 0; i < MSGS; i++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)com[i].c1.data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		blake3_hasher_update(&hasher, (const uint8_t *)p[i].c1.data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		for (size_t j = 0; j < com[i].c2.size(); j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)com[i].c2[j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 		for (size_t j = 0; j < p[i].c2.size(); j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)p[i].c2[j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 		for (size_t j = 0; j < _m[i].size(); j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)_m[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 
 	for (int rep = 0; rep < SHUFFLE_REPS; rep++) {
 		for (int j = 0; j < SIZE; j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)rho[rep][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 		blake3_hasher_update(&hasher, (const uint8_t *)tau[rep].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		blake3_hasher_update(&hasher, (const uint8_t *)mu[rep].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 		for (int i = 0; i < MSGS; i++) {
 			commit_t *di = &d[rep * MSGS + i];
 			blake3_hasher_update(&hasher, (const uint8_t *)di->c1.data(),
-					16 * DEGREE);
+					POLY_BYTES);
 			for (size_t j = 0; j < di->c2.size(); j++) {
 				blake3_hasher_update(&hasher, (const uint8_t *)di->c2[j].data(),
-						16 * DEGREE);
+						POLY_BYTES);
 			}
 		}
 	}
@@ -1570,10 +1569,9 @@ static void test() {
 				mpz_add_ui(tmp, tmp, (uint64_t) m);
 				if (x < 0) mpz_neg(tmp, tmp);
 				mpz_t r, cz;
-				const uint64_t wz[2] = { (uint64_t) c(0, z), (uint64_t) (c(0, z) >> 64) };
 				mpz_inits(r, cz, nullptr);
 				mpz_fdiv_r(r, tmp, params::poly_q::moduli_product());
-				mpz_import(cz, 2, -1, sizeof(uint64_t), 0, 0, wz);
+				mpz_set_ui(cz, c(0, z));
 				ok &= mpz_cmp(r, cz) == 0;
 				mpz_clears(r, cz, nullptr);
 			}

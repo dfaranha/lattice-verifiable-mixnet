@@ -3,7 +3,7 @@
  *
  * The voter's proof that a ballot is well formed (include/ballot_proof.h), on
  * LaZer's linear proofs, stated over LaZer's own ring R_64 = Z_q[Y]/(Y^64 + 1),
- * q the 88-bit BGV modulus.
+ * q the 61-bit BGV modulus.
  *
  * R_q of degree N = 4096 is R_64[X]/(X^K - Y) with K = N / 64 = 64: an element
  * a is sum_r X^r a_r(Y), its piece a_r holding the coefficients a[r + K l]. A

@@ -47,9 +47,9 @@ using namespace std;
 #define MSGS        2
 #endif
 /* Large modulus. Not named here: it is params::poly_q::moduli_product(), the
- * prime q = 2^88 - 25 2^16 + 1 of include/zq.hpp. q = 1 mod 2^16, so it is
- * 1 mod 2N as Table 1 requires and Z_q supports the length-16384 NTT the AEx
- * encoding needs. 5 is a non-residue, which keeps Y^2 - 5 irreducible and so
+ * prime q = 1428664771320348673 = 2^60.31 of include/zq.hpp. q = 1 mod 2^17, so
+ * it is 1 mod 2N as Table 1 requires and Z_q supports the length-16384 NTT the
+ * AEx encoding needs. 5 is a non-residue, which keeps Y^2 - 5 irreducible and so
  * lets pismall draw its challenges from the quadratic extension; see AEX_NR
  * there. */
 /* Small modulus. */
@@ -105,25 +105,23 @@ using namespace std;
 
 namespace params {
     using poly_p = zq::poly<DEGREE>;
-    /* One 88-bit prime, q = 2^88 - 25 * 2^16 + 1 (include/zq.hpp), so R_q
-     * has no zero divisors from a split modulus. The paper analyses 78, but
-     * its bound on the slack of Pi_BND drops a factor that proof's own
-     * correctness analysis requires, and with it restored 2^78 is about five
-     * bits short of B_Dec + B_DDec < q/2; see SOUNDNESS.md section 8. A
-     * coefficient is 16 bytes, so a ring element is the same 64 KiB it was. */
+    /* One 61-bit prime, q = 1428664771320348673 (include/zq.hpp), so R_q
+     * has no zero divisors from a split modulus. The paper analyses 78 bits
+     * with 2^40 drowning, which the slack of the trustees' Pi_BND pushed to 88
+     * (SOUNDNESS.md section 8); with Gaussian flooding that slack is 2^56.31
+     * and q is what scripts/flooding_params.py sizes for it. A coefficient is
+     * 8 bytes, so a ring element is 32 KiB. */
     using poly_q = zq::poly<DEGREE>;
     using poly_big = zq::poly<4 * DEGREE>;
 }
 
-/* The hashes in shuffle.cpp, pismall.cpp and pibnd.cpp absorb a ring element as
- * 16 * DEGREE bytes, at 38 call sites. That is the whole element only while a
- * coefficient is 16 bytes, two 64-bit residues under NFLlib and one
- * unsigned __int128 under zq; with any other layout every challenge would
- * leave part of each element out, which is the bug ntru_voting_impl's
- * SOUNDNESS.md records three times. */
-static_assert(16 * DEGREE == sizeof(params::poly_q::value_type) *
-              params::poly_q::nmoduli * params::poly_q::degree,
-              "the hashes absorb 16 * DEGREE bytes a ring element");
+/* The hashes in shuffle.cpp, pismall.cpp, pibnd.cpp and voting.cpp absorb a
+ * ring element as POLY_BYTES bytes. It has to be the whole element: with less,
+ * every challenge would leave part of each element out, which is the bug
+ * ntru_voting_impl's SOUNDNESS.md records three times. */
+#define POLY_BYTES  (sizeof(params::poly_q::value_type) * DEGREE)
+static_assert(POLY_BYTES == sizeof(params::poly_q),
+              "the hashes absorb a whole ring element");
 
 /*============================================================================*/
 /* Type definitions                                                           */

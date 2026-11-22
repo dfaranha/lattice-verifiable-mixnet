@@ -64,13 +64,13 @@ namespace pismall_mix_impl {
 #endif
 
 /* --- GR(q, AEX_DEG), the challenge domain ---------------------------------
- * A challenge drawn from Z_q is worth deg/q, which at q = 2^88 is not enough
+ * A challenge drawn from Z_q is worth deg/q, which at q = 2^60 is not enough
  * for one pass; drawing it from the Galois extension of degree AEX_DEG makes
  * it deg/q^AEX_DEG. Y^AEX_DEG - AEX_NR is irreducible because AEX_NR is a
  * non-residue modulo q and q = 1 mod 4. See the tower below, and SOUNDNESS.md
  * section 5.5.
  *
- * q = 2^88 - 25 2^16 + 1 is 1 mod 2^16, so -1 and 2 are squares, and 1 mod 3,
+ * q = 1428664771320348673 is 1 mod 2^17, so -1 and 2 are squares, and 1 mod 3,
  * which makes 3 a square too. 5 is the smallest non-residue; the test at the
  * bottom of this file checks that rather than assuming it. Being 5,
  * multiplying by it is three modular additions instead of a multiply and a
@@ -127,10 +127,13 @@ static void gr_mul_nr(fmpz_t r, const fmpz_t a, const fmpz_mod_ctx_t ctx) {
 /* Degree of the challenge extension over Z_q, 2 or 4. Section 6.5: the
  * algebraic term of Lemma 2 is 18 TAU / q^AEX_DEG. With q two 44-bit primes it
  * was 18 TAU / p_min^AEX_DEG, since an adversary worked modulo one of them,
- * and degree 2 gave only 2^-74, so it was 4. With q prime, degree 2 is
- * 2^-160 and one pass carries the whole thing; 4 is kept as an option. */
+ * and degree 2 gave only 2^-74, so it was 4. With q the 88-bit prime,
+ * degree 2 was 2^-160 and one pass carried the whole thing. With q the 61-bit
+ * prime of the flooding parameters, degree 2 is 18 * 1024 / 2^120.6 = 2^-106.5,
+ * short of 128, and passes are not bound to each other (AEX_REPS below), so
+ * it is 4 again: 2^-227. */
 #ifndef AEX_DEG
-#define AEX_DEG     2
+#define AEX_DEG     4
 #endif
 static_assert(AEX_DEG == 2 || AEX_DEG == 4, "the extension is quadratic or quartic");
 
@@ -386,11 +389,11 @@ static void aex_sample_set(params::poly_q & out, aex_set_t set) {
 static params::poly_q A[R][V];
 static params::poly_q (*s)[V], (*t)[R];
 /* The v_{i,j} of the prover, one element of Z_q per coefficient. Held as the
- * two limbs the value already is rather than as mpz_t: an initialised mpz_t
- * costs its struct, its limbs and a malloc header, which is five times the 16
- * bytes of the value and 3.7 GiB of the difference at TAU = 1024. */
+ * word the value already is rather than as mpz_t: an initialised mpz_t costs
+ * its struct, its limbs and a malloc header, many times the 8 bytes of the
+ * value, gigabytes of difference at TAU = 1024. */
 /* v[j][i][k] in aex_rpoly's layout: coefficient l at l. */
-static zq::u128 (*v)[TAU][V][params::poly_q::degree];
+static uint64_t (*v)[TAU][V][params::poly_q::degree];
 static gr_t *prover_y;                      /* prover_y[i] = l_i(x) */
 static gr_t (*prover_beta)[3];
 static gr_t (*prover_wt)[3];                /* l_i(x) l_0(x)^j */
@@ -400,8 +403,8 @@ static fmpz_t (*prover_r)[3][ETA];
  * of this order; the message is 2N + ETA elements, so it must exceed that. */
 #define AEX_COLS    ((size_t) 16384)
 
-/* One codeword: AEX_COLS elements of Z_q packed as two 64-bit limbs each, so a
- * codeword occupies exactly as much as the params::poly_big it replaces. */
+/* One codeword: AEX_COLS elements of Z_q packed as two 64-bit limbs each, the
+ * second 0 since q went below 2^64; the layout is the one 88-bit q needed. */
 typedef struct {
 	uint64_t w[2 * AEX_COLS];
 } aex_code_t;
@@ -427,7 +430,7 @@ static void pismall_free(void) {
  * the tests to look at. */
 static void pismall_prover_alloc(bool rows) {
 	H = rows ? new aex_code_t[TAU][3][V] : NULL;
-	v = new zq::u128[3][TAU][V][params::poly_q::degree];
+	v = new uint64_t[3][TAU][V][params::poly_q::degree];
 	prover_y = new gr_t[TAU + 1];
 	prover_beta = new gr_t[TAU][3];
 	prover_wt = new gr_t[TAU][3];
@@ -447,9 +450,9 @@ static void pismall_prover_free(void) {
 
 /* --- Arithmetic and transforms modulo q ------------------------------- */
 
-/* A value of Z_q. q is one 88-bit prime (include/zq.hpp), so a value is one
- * unsigned __int128 and the arithmetic is zq's. */
-typedef zq::u128 aex_w;
+/* A value of Z_q. q is one 61-bit prime (include/zq.hpp), so a value is one
+ * uint64_t and the arithmetic is zq's. */
+typedef uint64_t aex_w;
 
 static inline aex_w aex_mul(aex_w a, aex_w b) {
 	return zq::mul(a, b);
@@ -464,21 +467,16 @@ static inline aex_w aex_sub(aex_w a, aex_w b) {
 }
 
 static aex_w aex_pow(aex_w a, aex_w e) {
-	return zq::pow(a % zq::MODULUS, e);
+	return zq::pow(a, e);
 }
 
 /* A value of Z_q from an fmpz in [0, q), and back. */
 static inline aex_w aex_from_fmpz(const fmpz_t x) {
-	ulong w[2] = { 0, 0 };
-
-	fmpz_get_ui_array(w, 2, x);
-	return (aex_w) w[0] | ((aex_w) w[1] << 64);
+	return fmpz_get_ui(x);
 }
 
 static inline void aex_to_fmpz(fmpz_t r, aex_w x) {
-	const ulong w[2] = { (ulong) x, (ulong) (x >> 64) };
-
-	fmpz_set_ui_array(r, w, 2);
+	fmpz_set_ui(r, x);
 }
 
 /* A primitive n-th root of unity mod q, for n a power of two dividing q - 1:
@@ -657,7 +655,7 @@ static void aex_finish(aex_code_t & out) {
 	aex_ntt_dif(aex_buf, aex_tw, len);
 	for (size_t i = 0; i < AEX_COLS; i++) {
 		out.w[2 * i] = (uint64_t) aex_buf[i];
-		out.w[2 * i + 1] = (uint64_t) (aex_buf[i] >> 64);
+		out.w[2 * i + 1] = 0;
 	}
 }
 
@@ -726,7 +724,7 @@ typedef struct {
 } aex_rscalar;
 
 static void rs_from_fmpz(aex_rscalar & out, const fmpz_t x) {
-	out.s = aex_from_fmpz(x) % zq::MODULUS;
+	out.s = fmpz_fdiv_ui(x, zq::Q);
 }
 
 /* acc += x s. */
@@ -1250,11 +1248,11 @@ static inline aex_w aex_col_sym(const uint8_t *col, size_t r) {
 	uint64_t w[2];
 
 	memcpy(w, col + r * 16, 16);
-	return (aex_w) w[0] | ((aex_w) w[1] << 64);
+	return w[0];
 }
 
 static inline aex_w aex_code_sym(const aex_code_t *c, size_t i) {
-	return (aex_w) c->w[2 * i] | ((aex_w) c->w[2 * i + 1] << 64);
+	return c->w[2 * i];
 }
 
 static inline aex_w rs_mul(const aex_rscalar & s, aex_w y) {
@@ -1650,10 +1648,10 @@ static void pismall_hash(gr_t & x, gr_t & beta0, gr_t beta[TAU][3], fmpz_t q,
 
 	blake3_hasher_init(&hasher);
 	blake3_hasher_update(&hasher, root, BLAKE3_OUT_LEN);
-	blake3_hasher_update(&hasher, (const uint8_t *)com.c1.data(), 16 * DEGREE);
+	blake3_hasher_update(&hasher, (const uint8_t *)com.c1.data(), POLY_BYTES);
 	for (size_t i = 0; i < com.c2.size(); i++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)com.c2[i].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 	}
 	/* The statement, A and every t_i. Without it the challenges do not depend
 	 * on what is being proven, and a prover could pick the relation after
@@ -1662,13 +1660,13 @@ static void pismall_hash(gr_t & x, gr_t & beta0, gr_t beta[TAU][3], fmpz_t q,
 	for (int i = 0; i < R; i++) {
 		for (int j = 0; j < V; j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)A[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 	for (size_t i = 0; i < TAU; i++) {
 		for (int j = 0; j < R; j++) {
 			blake3_hasher_update(&hasher, (const uint8_t *)t[i][j].data(),
-					16 * DEGREE);
+					POLY_BYTES);
 		}
 	}
 
@@ -2503,11 +2501,11 @@ static size_t pismall_lib_bytes(const pismall_proof_t * pi) {
 /* The proof as published bytes, per pass: com (c1 and its R rows) and its
  * opening rd (ternary, 2 bits a coefficient); f and h, N uniform coefficients
  * each; rf and rh; the Merkle root; the ETA opened columns, each symbol at the
- * 88 bits of q rather than the 16 bytes it is held in; their paths. The column
+ * 61 bits of q rather than the 16 bytes it is held in; their paths. The column
  * indices are not sent: the verifier draws them from the transcript
  * (aex_sample_I), as it did to check the ones it was given, and the depth of
  * the tree is fixed by AEX_COLS. */
-#define Q_BITS      88
+static const int Q_BITS = zq::Q_BITS;
 
 static size_t aex_levels(void) {
 	size_t lv = 1;

@@ -92,8 +92,7 @@ static uint32_t uniform_below(uint32_t n) {
 }
 
 /* The coefficients of a, centred mod q, as the ballot proof takes them; ntt
- * says whether a is in the NTT domain. q has 88 bits, so a coefficient is read
- * from the two low limbs of its absolute value. */
+ * says whether a is in the NTT domain. */
 static void to_i128(__int128 out[DEGREE], const params::poly_q & a, bool ntt) {
 	params::poly_q b = a;
 	std::array < mpz_t, DEGREE > c;
@@ -111,8 +110,7 @@ static void to_i128(__int128 out[DEGREE], const params::poly_q & a, bool ntt) {
 	for (size_t i = 0; i < DEGREE; i++) {
 		util::center(c[i], c[i], params::poly_q::moduli_product(), half);
 		mpz_abs(abs, c[i]);
-		unsigned __int128 v = (unsigned __int128) mpz_getlimbn(abs, 0)
-				| (unsigned __int128) mpz_getlimbn(abs, 1) << 64;
+		unsigned __int128 v = mpz_getlimbn(abs, 0);
 		out[i] = mpz_sgn(c[i]) < 0 ? -(__int128) v : (__int128) v;
 		mpz_clear(c[i]);
 	}
@@ -231,22 +229,22 @@ static void dlin_hash(uint8_t h[BLAKE3_OUT_LEN], comkey_t & key, commit_t & X,
 	blake3_hasher_update(&hasher, (const uint8_t *)&index, sizeof(index));
 	for (int k = 0; k < WIDTH - HEIGHT; k++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)key.A1[0][k].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 	}
 	for (int k = 0; k < WIDTH; k++) {
 		blake3_hasher_update(&hasher, (const uint8_t *)key.A2[0][k].data(),
-				16 * DEGREE);
+				POLY_BYTES);
 	}
-	blake3_hasher_update(&hasher, (const uint8_t *)X.c1.data(), 16 * DEGREE);
-	blake3_hasher_update(&hasher, (const uint8_t *)X.c2[0].data(), 16 * DEGREE);
-	blake3_hasher_update(&hasher, (const uint8_t *)Y.c1.data(), 16 * DEGREE);
-	blake3_hasher_update(&hasher, (const uint8_t *)Y.c2[0].data(), 16 * DEGREE);
-	blake3_hasher_update(&hasher, (const uint8_t *)u.data(), 16 * DEGREE);
-	blake3_hasher_update(&hasher, (const uint8_t *)t.data(), 16 * DEGREE);
+	blake3_hasher_update(&hasher, (const uint8_t *)X.c1.data(), POLY_BYTES);
+	blake3_hasher_update(&hasher, (const uint8_t *)X.c2[0].data(), POLY_BYTES);
+	blake3_hasher_update(&hasher, (const uint8_t *)Y.c1.data(), POLY_BYTES);
+	blake3_hasher_update(&hasher, (const uint8_t *)Y.c2[0].data(), POLY_BYTES);
+	blake3_hasher_update(&hasher, (const uint8_t *)u.data(), POLY_BYTES);
+	blake3_hasher_update(&hasher, (const uint8_t *)t.data(), POLY_BYTES);
 	for (int j = 0; j < LIN_REPS; j++) {
-		blake3_hasher_update(&hasher, (const uint8_t *)w[j].data(), 16 * DEGREE);
-		blake3_hasher_update(&hasher, (const uint8_t *)_w[j].data(), 16 * DEGREE);
-		blake3_hasher_update(&hasher, (const uint8_t *)v[j].data(), 16 * DEGREE);
+		blake3_hasher_update(&hasher, (const uint8_t *)w[j].data(), POLY_BYTES);
+		blake3_hasher_update(&hasher, (const uint8_t *)_w[j].data(), POLY_BYTES);
+		blake3_hasher_update(&hasher, (const uint8_t *)v[j].data(), POLY_BYTES);
 	}
 	blake3_hasher_finalize(&hasher, h, BLAKE3_OUT_LEN);
 }
@@ -865,7 +863,7 @@ static void test() {
 		serial::bits pub;
 		static bgvenc_t *next = new bgvenc_t[MSGS];
 		size_t sz[4] = { };
-		const size_t elem = params::poly_q::degree * 88 / 8;
+		const size_t elem = params::poly_q::degree * zq::Q_BITS / 8;
 		int junk = 1;
 
 		mix_publish(pub, sz, list[0], m, _m, sigma, pk, key, junk);

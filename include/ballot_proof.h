@@ -8,7 +8,7 @@
  *
  * C, so that the C++ code can call it without compiling LaZer's headers:
  * elements of R_q are passed as their BALLOT_DEG coefficients, centred mod
- * q; q has 88 bits, so they are __int128.
+ * q, as __int128, which LaZer's integers are set from.
  */
 
 #ifndef BALLOT_PROOF_H
@@ -22,10 +22,10 @@ extern "C" {
 #endif
 
 /* The ring the ballots live in: DEGREE of common.h, which voting.cpp checks,
- * and params::poly_q's prime, 2^88 - 25 2^16 + 1, which voting.cpp checks
+ * and params::poly_q's prime, 1428664771320348673, which voting.cpp checks
  * too. */
 #define BALLOT_DEG 	4096
-#define BALLOT_Q 	(((__int128) 1 << 88) - ((__int128) 25 << 16) + 1)
+#define BALLOT_Q 	((__int128) 1428664771320348673LL)
 
 /* A vote for candidate j is X^(BALLOT_STRIDE j): the proof is stated over
  * LaZer's ring of degree 64, and these are the elements of R_q that lie in
