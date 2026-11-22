@@ -3,6 +3,7 @@
 #include "common.h"
 #include <sys/random.h>
 #include <cstdlib>
+#include "sample_z_small.h"
 
 void ghl_sample_message(params::poly_q & m) {
 	// Sample a short polynomial.
@@ -76,12 +77,36 @@ void bgv_rdc(params::poly_p & m) {
 	}
 }
 
-// Generate a key pair.
+/* A polynomial with coefficients from D_sigma, centred at zero, in the
+ * coefficient domain; the squared norm and largest coefficient are added to
+ * the running totals for the caller's rejection test. */
+static void bgv_sample_gauss(params::poly_q & r, double sigma, int64_t & l2,
+		int64_t & linf) {
+	__int128 v[DEGREE];
+
+	for (size_t i = 0; i < DEGREE; i++) {
+		int64_t z = sample_z(0.0, sigma);
+
+		v[i] = z;
+		l2 += z * z;
+		linf = max(linf, z < 0 ? -z : z);
+	}
+	util::set_signed(r, v);
+}
+
+/* Generate a key pair: (s, e) from D_{SIGMA_S}, drawn again past
+ * ||(s, e)||_2^2 > KEY_L2SQ, which the hint analysis bounds the key by. */
 void bgv_keygen(bgvkey_t & pk, params::poly_q & sk) {
-	params::poly_q e = nfl::ZO_dist();
+	params::poly_q e;
+	int64_t l2, linf;
+
+	do {
+		l2 = linf = 0;
+		bgv_sample_gauss(sk, SIGMA_S, l2, linf);
+		bgv_sample_gauss(e, SIGMA_S, l2, linf);
+	} while (l2 > KEY_L2SQ);
 	pk.a = nfl::uniform();
 
-	sk = nfl::ZO_dist();
 	sk.ntt_pow_phi();
 	e.ntt_pow_phi();
 
@@ -106,9 +131,17 @@ void bgv_keyshare(params::poly_q s[], size_t shares, params::poly_q & sk) {
 void bgv_encrypt_rand(bgvenc_t & c, bgvkey_t & pk, params::poly_p & m,
 		params::poly_q & r_out, params::poly_q & e1_out, params::poly_q & e2_out) {
 	std::array < mpz_t, DEGREE > coeffs;
-	params::poly_q e1 = nfl::ZO_dist();
-	params::poly_q e2 = nfl::ZO_dist();
-	params::poly_q r = nfl::ZO_dist();
+	params::poly_q e1, e2, r;
+	int64_t l2, linf;
+
+	/* (r, e1, e2) from D_{SIGMA_R}, drawn again past the l2 bound the ballot
+	 * proof shows or the l_inf bound the proof of re-encryption shows. */
+	do {
+		l2 = linf = 0;
+		bgv_sample_gauss(r, SIGMA_R, l2, linf);
+		bgv_sample_gauss(e1, SIGMA_R, l2, linf);
+		bgv_sample_gauss(e2, SIGMA_R, l2, linf);
+	} while (l2 > RAND_L2SQ || linf > RAND_INF);
 
 	r_out = r;
 	e1_out = e1;

@@ -119,9 +119,9 @@ $(OBJ)/pismall-const.o: src/pismall.cpp $(STAMP) | $(OBJ)
 	$(CPP) $(CFLAGS) -UTAU -DTAU='AEX_PAD2(MSGS)' \
 		-DPISMALL_R='(HEIGHT+1)' -DPISMALL_V='(WIDTH+1)' -c $< -o $@
 
-# pismall again, at the mix-net's own relation (R = HEIGHT + 2 rows, V = WIDTH + 3
-# components, the defaults in the source): the proof that each re-encryption adds
-# an encryption of zero with short randomness. Amortized like the one above over
+# pismall again, at the mix-net's own relation (R = HEIGHT + 2 rows, V = WIDTH +
+# 3 REENC_DIGITS components, set in the source under PISMALL_MIX): the proof
+# that each re-encryption adds an encryption of zero with short randomness. Amortized like the one above over
 # the MSGS re-encryptions of a mix server, padded to a power of two.
 $(OBJ)/pismall-mix.o: src/pismall.cpp $(STAMP) | $(OBJ)
 	$(CPP) $(CFLAGS) -UTAU -DTAU='AEX_PAD2(MSGS)' -DPISMALL_MIX -c $< -o $@
@@ -139,11 +139,16 @@ $(OBJ)/pibnd-short.o: src/pibnd.cpp $(STAMP) | $(OBJ)
 $(OBJ)/pibnd-dec.o: src/pibnd.cpp $(STAMP) | $(OBJ)
 	$(CPP) $(CFLAGS) -DPIBND_DEC -c $< -o $@
 
-bdlop: src/bdlop.cpp $(OBJ)/bgv.o $(COMMON) $(STAMP)
-	$(CPP) $(CFLAGS) -DMAIN src/bdlop.cpp $(OBJ)/bgv.o $(COMMON) -o $@ $(LIBS)
+# BGV draws its key and randomness from the discrete Gaussian sampler of
+# src/sample_z_small.c, so whatever links bgv links that too.
+SAMPLERS = $(OBJ)/sample_z_small.o $(OBJ)/sample_z_large.o
 
-bgv: src/bgv.cpp $(COMMON) $(STAMP)
-	$(CPP) $(CFLAGS) -DMAIN src/bgv.cpp $(COMMON) -o $@ $(LIBS)
+bdlop: src/bdlop.cpp $(OBJ)/bgv.o $(SAMPLERS) $(COMMON) $(STAMP)
+	$(CPP) $(CFLAGS) -DMAIN src/bdlop.cpp $(OBJ)/bgv.o $(SAMPLERS) $(COMMON) \
+		-o $@ $(LIBS)
+
+bgv: src/bgv.cpp $(SAMPLERS) $(COMMON) $(STAMP)
+	$(CPP) $(CFLAGS) -DMAIN src/bgv.cpp $(SAMPLERS) $(COMMON) -o $@ $(LIBS)
 
 shuffle: src/shuffle.cpp $(OBJ)/bdlop.o $(OBJ)/pismall-const.o \
 		$(OBJ)/pibnd-short.o $(OBJ)/sample_z_small.o $(OBJ)/sample_z_large.o \

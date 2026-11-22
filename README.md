@@ -83,7 +83,8 @@ trustees, and runs every proof of the paper's protocol:
 - each mix server in turn re-encrypts every ciphertext with a fresh encryption
   of zero `E_i`, publishes a commitment to each `E_i` and proves, with one
   amortized `\Pi_SMALL` over all of them, that each opens to an encryption of
-  zero with ternary randomness (`pismall_mix_*` in `include/pismall.h`). The
+  zero with randomness of coefficients at most 121, given as five
+  balanced-ternary digits (`pismall_mix_*` in `include/pismall.h`). The
   verifier adds each input into the commitment to its `E_i` itself, which gives
   the commitments to the re-encryptions, and the server publishes the
   re-encryptions permuted with a proof of shuffle over those;
@@ -129,7 +130,7 @@ and a half minutes, three of them the ballot proofs, and half a GiB; at `MSGS =
 `-DMIXERS=<n>` the number of mix servers.
 
 The ballot proof (`src/ballot_proof.c`) shows, with LaZer's linear proofs, that
-(u, v) = (ar + 2e1, br + 2e2 + m) with r, e1, e2 ternary and short and m a vote
+(u, v) = (ar + 2e1, br + 2e2 + m) with r, e1, e2 short and m a vote
 for one of NCAND candidates, or 0 for a blank one. A vote for candidate j is
 X^(64j): the proof is stated over LaZer's own ring of degree 64,
 R_64 = Z_q[Y]/(Y^64 + 1), with R_q = R_64[X]/(X^64 - Y), and X^(64j) = Y^j is
@@ -144,12 +145,13 @@ elements, not 384. It is bound to the election and the voter, so it cannot be
 copied to another voter's ballot. `lazer/ballot.py` describes it, and
 `lazer/ballot.h` is generated from it, from `third_party/lazer/scripts`, with
 `sage lin-codegen.sage ../../../lazer/ballot.py > ../../../lazer/ballot.h`, for
-a 114-bit proof modulus. LaZer's default target, a root Hermite factor of
+a 121-bit proof modulus. LaZer's default target, a root Hermite factor of
 1.0044, is about 102 bits core-SVP under the lattice-estimator, so the file asks
-for 1.0036: MLWE 134.4 and MSIS 136.1 bits (`LWE.estimate.rough`, `SIS.lattice`
-with `RC.ADPS16`), knowledge error 2^-127. The proof is about 62 KiB, against
-92 KiB for the lifted statement, and on a laptop takes 4.4 s to prove and 3.0 s
-to check, against 15.3 s and 10.6 s measured alongside it.
+for 1.0036: MLWE 136.1 and MSIS 135.5 bits (`LWE.estimate.rough`, `SIS.lattice`
+with `RC.ADPS16`), knowledge error 2^-127. The randomness (r, e1, e2) is a
+discrete Gaussian (`SIGMA_R` in `include/common.h`), so the proof shows
+||(r, e1, e2)|| <= 680.2 where ternary randomness needed 94.1; it is about
+69.5 KB.
 
 ### Memory requirements
 

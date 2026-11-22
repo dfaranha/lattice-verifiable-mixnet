@@ -21,11 +21,13 @@ deg   = 64
 mod   = 309485009821345068723142657
 dim   = (130, 195)
 wpart = [list(range(192)), [192, 193], [194]]
-# ZO_dist: each coefficient of r, e1, e2 is +-1 with probability 1/2, so
-# ||(r, e1, e2)||^2 is about 6144, far below 1.2^2 * 6144.
-wl2   = [1.2*sqrt(3*4096*0.5), 0, 1]
+# (r, e1, e2) is drawn from D_sigma, sigma = SIGMA_R = 4.7792, and drawn again
+# past ||(r, e1, e2)||^2 > RAND_L2SQ = 462672 = floor(R1^2), R1 = e^(1/4) sigma
+# sqrt(3 * 4096) = 680.2, or a coefficient past RAND_INF = 121
+# (include/common.h, scripts/flooding_params.py).
+wl2   = [sqrt(462672), 0, 1]
 wbin  = [0, 1, 0]
-wlinf = 1
+wlinf = 121
 # LaZer's default target, a root Hermite factor of 1.0044, is about 102 bits
 # core-SVP (lattice-estimator); 1.0036 gives 128 or more.
 DELTA_TARGET = 1.0036

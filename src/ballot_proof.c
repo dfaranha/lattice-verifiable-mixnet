@@ -48,9 +48,6 @@
 #define COL_U2 	(3 * K + 2)
 #define PARAMS 	lvm_ballot
 
-/* floor(B^2) for the bound on ||(r, e1, e2)||, B = 1.2 sqrt(3 * 4096 / 2) as
- * in lazer/ballot.py. */
-#define L2_RE 	8847
 
 static const uint8_t ppseed[32] = "lvm ballot proof, LaZer v1";
 
@@ -203,8 +200,8 @@ static int witness_ok(const int64_t r[], const int64_t e1[], const int64_t e2[],
 	int64_t l2 = 0, ones = 0;
 
 	for (int i = 0; i < N; i++) {
-		if (r[i] < -1 || r[i] > 1 || e1[i] < -1 || e1[i] > 1 || e2[i] < -1
-				|| e2[i] > 1 || m[i] < 0 || m[i] > 1) {
+		if (llabs(r[i]) > BALLOT_LINF || llabs(e1[i]) > BALLOT_LINF
+				|| llabs(e2[i]) > BALLOT_LINF || m[i] < 0 || m[i] > 1) {
 			return 0;
 		}
 		l2 += r[i] * r[i] + e1[i] * e1[i] + e2[i] * e2[i];
@@ -213,7 +210,7 @@ static int witness_ok(const int64_t r[], const int64_t e1[], const int64_t e2[],
 			return 0;
 		}
 	}
-	return l2 <= L2_RE && ones <= 1;
+	return l2 <= BALLOT_L2SQ && ones <= 1;
 }
 
 void ballot_setup(void) {

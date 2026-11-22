@@ -42,6 +42,12 @@ namespace pismall_mix_impl {
 #ifndef PISMALL_R
 #define PISMALL_R   (HEIGHT+2)
 #endif
+/* The proof of re-encryption takes rho, e1 and e2 as REENC_DIGITS
+ * balanced-ternary digits each, so that its exact ternary sets give the
+ * l_inf bound RAND_INF on Gaussian randomness. */
+#if defined(PISMALL_MIX) && !defined(PISMALL_V)
+#define PISMALL_V   (WIDTH+3*REENC_DIGITS)
+#endif
 #ifndef PISMALL_V
 #define PISMALL_V   (WIDTH+3)
 #endif
@@ -2677,24 +2683,33 @@ static void pismall_lib_free(pismall_proof_t * pi) {
  * Each mix server commits to the encryption of zero E_i = (u_i, v_i) it adds to
  * the i-th input, u_i = a rho_i + p e1_i and v_i = b rho_i + p e2_i, and proves
  * that every one of those commitments opens to such an encryption with
- * ternary rho_i, e1_i, e2_i and ternary commitment randomness r_i:
+ * ternary commitment randomness r_i and rho_i, e1_i, e2_i bounded by RAND_INF.
+ * Those are Gaussian, as the hint analysis of the decryption needs, so each is
+ * written as D = REENC_DIGITS balanced-ternary digits, x = sum_k 3^k x_k, and
+ * the digits are the witness:
  *
  *   row 0    P_i.c1    = r_0 + sum_j A1[0][j] r_{j+HEIGHT}
- *   row 1    P_i.c2[0] = sum_j A2[0][j] r_j + a rho_i + p e1_i
- *   row 2    P_i.c2[1] = sum_j A2[1][j] r_j + b rho_i + p e2_i
+ *   row 1    P_i.c2[0] = sum_j A2[0][j] r_j + sum_k 3^k (a rho_ik + p e1_ik)
+ *   row 2    P_i.c2[1] = sum_j A2[1][j] r_j + sum_k 3^k (b rho_ik + p e2_ik)
  *
- * R = HEIGHT + 2 rows and V = WIDTH + 3 components, all ternary: the relation
- * Pi_SMALL is run on in Pi_Mix of the paper. Both prover and verifier build it
- * from the commitment key and the encryption key alone.
+ * R = HEIGHT + 2 rows and V = WIDTH + 3 D components, all ternary, so the
+ * digits bound every coefficient by (3^D - 1) / 2 = RAND_INF exactly. Both
+ * prover and verifier build it from the commitment key and the encryption key
+ * alone.
  */
-static_assert(R == HEIGHT + 2 && V == WIDTH + 3 && SIZE == 2,
-		"the mix-net's relation has three rows and seven components");
+#define D_RE        REENC_DIGITS
+#define COL_RHO     WIDTH
+#define COL_E1      (WIDTH + D_RE)
+#define COL_E2      (WIDTH + 2 * D_RE)
+static_assert(R == HEIGHT + 2 && V == WIDTH + 3 * D_RE && SIZE == 2,
+		"the mix-net's relation has three rows and WIDTH + 3 D components");
+static_assert(2 * RAND_INF + 1 == 243 && D_RE == 5,
+		"RAND_INF is what five balanced-ternary digits reach");
 
 static void aex_mix_matrix(comkey_t & key, bgvkey_t & pk) {
-	params::poly_q one = 1, p = PRIMEP;
+	params::poly_q one = 1;
 
 	one.ntt_pow_phi();
-	p.ntt_pow_phi();
 	for (int i = 0; i < R; i++) {
 		for (int j = 0; j < V; j++) {
 			A[i][j] = 0;
@@ -2708,10 +2723,16 @@ static void aex_mix_matrix(comkey_t & key, bgvkey_t & pk) {
 		A[1][j] = key.A2[0][j];
 		A[2][j] = key.A2[1][j];
 	}
-	A[1][WIDTH] = pk.a;
-	A[2][WIDTH] = pk.b;
-	A[1][WIDTH + 1] = p;
-	A[2][WIDTH + 2] = p;
+	for (int k = 0, w = 1; k < D_RE; k++, w *= 3) {
+		params::poly_q c = w, pc = PRIMEP * w;
+
+		c.ntt_pow_phi();
+		pc.ntt_pow_phi();
+		A[1][COL_RHO + k] = pk.a * c;
+		A[2][COL_RHO + k] = pk.b * c;
+		A[1][COL_E1 + k] = pc;
+		A[2][COL_E2 + k] = pc;
+	}
 
 	for (int j = 0; j < V; j++) {
 		aex_sets[j] = AEX_TER;
@@ -2730,9 +2751,33 @@ static void aex_mix_stmt(const commit_t * P, size_t n) {
 	}
 }
 
+/* x, in the coefficient domain with coefficients of at most RAND_INF, as its
+ * D_RE balanced-ternary digits, each in the NTT domain. A coefficient past
+ * the bound leaves a remainder no digit holds, and the digits then open to
+ * something else than x, which the proof rejects. */
+static void aex_mix_digits(params::poly_q out[], const params::poly_q & x) {
+	static __int128 c[DEGREE], d[D_RE][DEGREE];
+
+	util::centred(c, x);
+	for (size_t l = 0; l < DEGREE; l++) {
+		__int128 v = c[l];
+
+		for (int k = 0; k < D_RE; k++) {
+			__int128 m = ((v % 3) + 3) % 3;
+
+			d[k][l] = (m == 2 ? -1 : m);
+			v = (v - d[k][l]) / 3;
+		}
+	}
+	for (int k = 0; k < D_RE; k++) {
+		util::set_signed(out[k], d[k]);
+		out[k].ntt_pow_phi();
+	}
+}
+
 /* The witness: the commitment randomness, already in the NTT domain as
- * bdlop_sample_rand leaves it, and the encryption randomness, in the
- * coefficient domain as bgv_encrypt_rand returns it. */
+ * bdlop_sample_rand leaves it, and the digits of the encryption randomness,
+ * which bgv_encrypt_rand returns in the coefficient domain. */
 static void aex_mix_wit(const vector < params::poly_q > *r,
 		const params::poly_q * rho, const params::poly_q * e1,
 		const params::poly_q * e2, size_t n) {
@@ -2742,12 +2787,15 @@ static void aex_mix_wit(const vector < params::poly_q > *r,
 		for (int j = 0; j < WIDTH; j++) {
 			s[i][j] = r[k][j];
 		}
-		s[i][WIDTH] = rho[k];
-		s[i][WIDTH].ntt_pow_phi();
-		s[i][WIDTH + 1] = e1[k];
-		s[i][WIDTH + 1].ntt_pow_phi();
-		s[i][WIDTH + 2] = e2[k];
-		s[i][WIDTH + 2].ntt_pow_phi();
+		if (i >= n && n > 0) {
+			for (int j = WIDTH; j < V; j++) {
+				s[i][j] = s[0][j];
+			}
+			continue;
+		}
+		aex_mix_digits(&s[i][COL_RHO], rho[k]);
+		aex_mix_digits(&s[i][COL_E1], e1[k]);
+		aex_mix_digits(&s[i][COL_E2], e2[k]);
 	}
 }
 }

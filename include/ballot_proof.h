@@ -32,6 +32,11 @@ extern "C" {
  * one element of it. So there are at most BALLOT_MAXCAND candidates. */
 #define BALLOT_STRIDE 	(BALLOT_DEG / 64)
 #define BALLOT_MAXCAND 	64
+/* The bounds the proof shows on the randomness (r, e1, e2): ||.||_2^2 at most
+ * BALLOT_L2SQ, which is RAND_L2SQ of include/common.h, and each coefficient at
+ * most BALLOT_LINF, RAND_INF there, which lazer/ballot.py declares as wlinf. */
+#define BALLOT_L2SQ 	462672
+#define BALLOT_LINF 	121
 
 /* Initialise LaZer; call once before proving or verifying. */
 void ballot_setup(void);

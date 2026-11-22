@@ -47,6 +47,8 @@
 
 static_assert(BALLOT_DEG == DEGREE, "the ballot proof is for this ring");
 static_assert((zq::u128) BALLOT_Q == zq::MODULUS, "the ballot proof is for this q");
+static_assert(BALLOT_L2SQ == RAND_L2SQ && BALLOT_LINF == RAND_INF,
+		"the ballot proof bounds the randomness bgv_encrypt_rand draws");
 
 /* The distributed BGV of src/bgv.cpp, which common.h does not declare. */
 void bgv_keyshare(params::poly_q s[], size_t shares, params::poly_q & sk);

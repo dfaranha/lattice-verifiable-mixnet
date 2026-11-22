@@ -75,6 +75,23 @@ using namespace std;
 #if PARTIES != 4
 #error "lattice-verifiable-mixnet: the decryption budget and q are sized for 4 trustees, so PARTIES must be 4"
 #endif
+/* Widths and bounds of the BGV secrets, from scripts/flooding_params.py at
+ * V_max = 200000 ballots. Adaptive Hint-MLWE [HKMNS26], which is what lets the
+ * trustees' flooding noise be small, needs every secret a partial decryption
+ * leaks a noisy linear function of to be a discrete Gaussian above the
+ * smoothing parameter, so none of them is ternary any more: the key (s, e) is
+ * drawn from D_{SIGMA_S}, rejected past ||(s, e)||_2^2 > KEY_L2SQ, and the
+ * randomness (r, e1, e2) of every encryption and re-encryption from
+ * D_{SIGMA_R}, rejected past ||(r, e1, e2)||_2^2 > RAND_L2SQ or a coefficient
+ * past RAND_INF. The ballot proof shows the l2 bound; the proof of
+ * re-encryption shows the l_inf one, on REENC_DIGITS balanced-ternary digits
+ * of each coefficient, which is why RAND_INF is (3^5 - 1) / 2. */
+#define SIGMA_S     54.070
+#define KEY_L2SQ    26808577
+#define SIGMA_R     4.7792
+#define RAND_L2SQ   462672
+#define REENC_DIGITS 5
+#define RAND_INF    121
 /* Security level for Distributed Decryption. */
 #define BGVSEC      40
 /* Bound for Distributed Decryption: 2^BGVSEC * (B_Dec / (p * xi)), the paper's
