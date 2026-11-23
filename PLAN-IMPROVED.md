@@ -37,7 +37,7 @@ different scheme.*
 | # | Stage | Work |
 |---|---|---|
 | 1 | Encryption, keys, ballots **(done, see below)** | MLWE arithmetic for N = 256 and this q; key generation without a dealer (commit to H(b_j), reveal b_j, LNP proof of b_j = A s_j + e_j with norm <= K/2); voter encryption with Gaussian randomness rejected at R1; the LaZer ballot proof (exact l2 on r, binary m), bound to (eid, voter, u, v) |
-| 2 | Decryption | E' from a PRF keyed per server, rejected at ||E'||_2 <= B_E; partial decryptions; LNP proofs in batches of 64 (share relation, its norm, the decryption equation, exact l2 on E'); combining and decoding |
+| 2 | Decryption **(done, see below)** | E' from a PRF keyed per server, rejected at ||E'||_2 <= B_E; partial decryptions; LNP proofs in batches of 64 (share relation, its norm, the decryption equation, exact l2 on E'); combining and decoding |
 | 3 | Mixing | re-encryption with LNP exact-l2 bounds; the grand-product shuffle argument over Z_q (7 repetitions, ciphertexts compressed to scalars, running products); batches of 64 |
 | 4 | Tests and measurements | attack tests as in the other codebases; 64/256/1000 votes on alice |
 
@@ -62,3 +62,35 @@ different scheme.*
   DELTA 1.0044 (~102 bits) without the one-hot rows (reproduced: 32.46 / 33.52 KiB; at 1.0036 the
   note's ballot relation is 34.69 KiB, so one-hot costs 1.65 KiB). Ciphertext 9264 B.
 - Decryption with the whole key (testing only), tally checked. Stage 2 replaces it.
+
+## Stage 2: done (2026-11-24)
+
+Threshold decryption with flooding, in the same binary: `src/improved/flood.cpp` (PRF and sampler),
+`dec_*`, `partial_decrypt`, `combine` in `src/improved/scheme.cpp`, LaZer parameters
+`lazer/improved_dec.{py,h,log}`. Whole-key `decrypt` stays as the test oracle only.
+
+- sigma_f = 180475451.60137343 and B_E = 4870432825 from `params.sage` (`scheme(k = 7, ks = 32)`,
+  lnp stack, no return codes) at full precision; margin q/4 - (2KR + R + 4 B_E) = 46.6 (static_assert).
+- kappa_j: 32 bytes from getrandom at key generation, never published. E'_{j,c} = COSAC
+  (src/sample_z_small.c's double-precision algorithm, centre 0) driven by SHAKE128("improved/flood/1"
+  || kappa_j || eid || u || v), resampled from the same stream while ||E'||_2^2 > B_E^2 (128-bit
+  integers). SHAKE128, not SHAKE256: LaZer only has SHAKE128; it is a PRF at 128 bits with a 256-bit key.
+- d_{j,c} = <u, s_j> + E' in R_q, published as a full ring element (1158 B).
+- Proof per trustee per batch of 64: one LNP statement over R_q, witness (s_j, e_j, E'_0..E'_63),
+  rows A s_j + e_j = b_j and <u_i, s_j> + E'_i = d_i; ||(s_j, e_j)||_2^2 <= KEY_L2SQ, each
+  ||E'_i||_2 <= B_E. Context (eid, j, batch, n) and SHAKE128 of the batch's (u, v, d). A partial last
+  batch is padded with u = 0, d = 0, E' = 0 (verifier pads alike), so it costs a full proof.
+- **LaZer limit:** the exact l2 proof writes B^2 - ||x||^2 in binary into one ring element of
+  the proof ring, so B^2 < 2^d. B_E^2 = 2^64.36 > 2^64: with lin-codegen's default d = 64 the prover
+  writes past the element and segfaults (int_binexp). `improved_dec.py` sets d = 128 (allowed by
+  lin-codegen; LaZer's lin prover supports 64 and 128). No LaZer change. The note's 2.85 KB was
+  a lin-codegen size at d = 64, never run.
+- lin-codegen (DELTA 1.0036, d = 128): 205.36 KiB per batch, proof modulus 2^95, knowledge error
+  2^-127 under MSIS(15, 215, 2^61.45), MLWE(37, 22, [-1,1]), root Hermite factors 1.003594 /
+  1.003530, repetition rate 12.06. Measured 205.6 KB per batch = 3.21 KB per ballot (+ 1.16 KB d).
+  For comparison at d = 64 (does not run): 182.66 KiB at 1.0036, 177.65 KiB at 1.0044 (2.84 KB per
+  ballot, the note's 2.85 KB reproduced); d = 128 at 1.0044: 201.22 KiB.
+- Tests: 32 (21 of stage 1 + 11), all pass at MSGS = 64 and MSGS = 100 (one full batch and one
+  padded batch of 36). Honest noise max ||eps||_inf = 2^30.5, about 8% of q/4.
+- Timings (i7-10510U, not alice, one core): prove 7-13 s per batch, verify 5.4 s per batch; partial
+  decryption 0.6 ms per ballot; peak memory 0.67 GB at MSGS = 64.

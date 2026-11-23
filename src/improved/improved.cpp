@@ -1,8 +1,8 @@
 /**
  * @file
  *
- * The improved [ABGS23] scheme end to end, stage 1 (PLAN-IMPROVED.md), with
- * MSGS voters, PARTIES = 4 trustees and NCAND candidates:
+ * The improved [ABGS23] scheme end to end, stages 1 and 2 (PLAN-IMPROVED.md),
+ * with MSGS voters, PARTIES = 4 trustees and NCAND candidates:
  *
  *   1. Arithmetic: products in R_q through the CRT-NTT against the schoolbook
  *      reference and GMP.
@@ -12,10 +12,13 @@
  *   3. Casting: each voter encrypts a one-hot vote under b and proves the
  *      ballot with LNP, bound to the election and to the voter; the board
  *      reads every ballot from bytes and checks its proof.
- *   4. Decryption with the whole key s = sum_j s_j (testing only; the
- *      trustees decrypt in stage 2) and the tally.
+ *   4. Threshold decryption: each trustee reads the ballots from the board,
+ *      posts d_j = <u, s_j> + E'_j for each, with E'_j from its PRF, and an
+ *      LNP proof per batch of DEC_BATCH; everybody reads the entries from
+ *      bytes, verifies every proof, combines w = v - sum_j d_j, decodes and
+ *      counts. Decryption with the whole key s = sum_j s_j is the test oracle.
  *
- * Then the key proofs and the ballots are attacked.
+ * Then the key proofs, the ballots and the decryption proofs are attacked.
  */
 
 #include <cmath>
@@ -232,6 +235,20 @@ static void test(void) {
 	static uint8_t vote_m[MSGS][N], plain[N];
 	static std::vector < uint8_t > proof[MSGS], board[MSGS], keyentry[PARTIES],
 			keyproof[PARTIES];
+	/* threshold decryption: per trustee, partial decryptions, their noise,
+	 * the published entries (one per batch), and what is read back */
+	static const int NB = (MSGS + DEC_BATCH - 1) / DEC_BATCH;
+	static vec bread[PARTIES];
+	static ct_t bct[MSGS];
+	static poly dpart[PARTIES][MSGS], dread[PARTIES][MSGS];
+	static int64_t flood[PARTIES][MSGS][N];
+	static std::vector < uint8_t > decentry[PARTIES][NB], decproof[PARTIES][NB];
+	int count_oracle[NCAND + 1] = { }, flood_restarts = 0;
+	int64_t eps_max = 0;
+	double flood_sd = 0;
+	size_t dec_proof_bytes = 0, dec_proof_max = 0;
+	double t_pdec[PARTIES] = { }, t_dprove[PARTIES] = { },
+			t_dverify[PARTIES] = { }, t_combine = 0;
 	uint8_t rho[32], eid[16], ctx[CTX_BYTES], commit[PARTIES][HASH_BYTES];
 	int votes[MSGS], count[NCAND + 1] = { }, expect[NCAND + 1] = { };
 	int key_restarts = 0, rand_restarts = 0;
@@ -283,6 +300,7 @@ static void test(void) {
 			ok &= memcmp(h, commit[j], HASH_BYTES) == 0;
 			key_ctx(ctx, eid, j);
 			ok &= key_verify(pf, pp, bj, ctx, sizeof(ctx));
+			bread[j] = bj;
 			if (j == 0) {
 				b = bj;
 			} else {
@@ -517,6 +535,7 @@ static void test(void) {
 	} TEST_END;
 
 	TEST_ONCE("every ballot decrypts to its vote, read from the board") {
+		/* with the whole key: the test oracle */
 		ok = true;
 		t0 = now();
 		for (int i = 0; i < MSGS; i++) {
@@ -526,10 +545,80 @@ static void test(void) {
 			decrypt(plain, c, skh);
 			ok &= memcmp(plain, vote_m[i], N) == 0;
 			int j = vote_of(plain, NCAND);
-			count[j < 0 ? NCAND : j]++;
+			count_oracle[j < 0 ? NCAND : j]++;
 		}
 		t_dec = now() - t0;
 		TEST_ASSERT(ok, end);
+	} TEST_END;
+
+	/* Threshold decryption. Each trustee reads the ballots from the board,
+	 * posts its partial decryptions batch by batch with a proof of each. */
+	for (int i = 0; i < MSGS; i++) {
+		std::vector < uint8_t > pf;
+		get_ballot(bct[i], pf, board[i]);
+	}
+	ok = true;
+	for (int j = 0; j < PARTIES; j++) {
+		std::array < ntt_pre, K > sp;
+
+		t0 = now();
+		share_pre(sp, sh[j]);
+		for (int i = 0; i < MSGS; i++) {
+			flood_restarts += partial_decrypt(dpart[j][i], flood[j][i], sh[j], sp,
+					eid, bct[i]);
+		}
+		t_pdec[j] = now() - t0;
+		t0 = now();
+		for (int b = 0; b < NB; b++) {
+			int n = std::min(DEC_BATCH, MSGS - b * DEC_BATCH);
+			ok &= dec_prove(decproof[j][b], pp, sh[j], &bct[b * DEC_BATCH],
+					&dpart[j][b * DEC_BATCH], &flood[j][b * DEC_BATCH], n, eid, j, b);
+			decentry[j][b].clear();
+			put_dec(decentry[j][b], &dpart[j][b * DEC_BATCH], n, decproof[j][b]);
+			dec_proof_bytes += decproof[j][b].size();
+			dec_proof_max = std::max(dec_proof_max, decproof[j][b].size());
+		}
+		t_dprove[j] = now() - t0;
+	}
+
+	TEST_ONCE("every trustee proves its partial decryptions") {
+		TEST_ASSERT(ok, end);
+	} TEST_END;
+
+	TEST_ONCE("every trustee's decryption proofs verify from bytes") {
+		ok = true;
+		for (int j = 0; j < PARTIES; j++) {
+			t0 = now();
+			for (int b = 0; b < NB; b++) {
+				int n = std::min(DEC_BATCH, MSGS - b * DEC_BATCH);
+				std::vector < uint8_t > pf;
+				ok &= get_dec(&dread[j][b * DEC_BATCH], n, pf, decentry[j][b]);
+				ok &= dec_verify(pf, pp, bread[j], &bct[b * DEC_BATCH],
+						&dread[j][b * DEC_BATCH], n, eid, j, b);
+			}
+			t_dverify[j] = now() - t0;
+		}
+		TEST_ASSERT(ok, end);
+	} TEST_END;
+
+	TEST_ONCE("the partial decryptions combine to every vote") {
+		ok = true;
+		t0 = now();
+		for (int i = 0; i < MSGS; i++) {
+			poly d[PARTIES];
+			for (int j = 0; j < PARTIES; j++) {
+				d[j] = dread[j][i];
+			}
+			eps_max = std::max(eps_max, combine(plain, bct[i], d, PARTIES));
+			ok &= memcmp(plain, vote_m[i], N) == 0;
+			int v = vote_of(plain, NCAND);
+			ok &= v >= -1;
+			count[v < 0 ? NCAND : v]++;
+		}
+		t_combine = now() - t0;
+		TEST_ASSERT(ok, end);
+		/* and the noise is within the proven bound */
+		TEST_ASSERT(4 * (uint64_t) eps_max < Q, end);
 	} TEST_END;
 
 	TEST_ONCE("the tally is the votes cast") {
@@ -537,6 +626,175 @@ static void test(void) {
 			expect[votes[i]]++;
 		}
 		TEST_ASSERT(memcmp(count, expect, sizeof(count)) == 0, end);
+		TEST_ASSERT(memcmp(count_oracle, expect, sizeof(count)) == 0, end);
+	} TEST_END;
+
+	TEST_ONCE("the same ciphertext gets the same flooding noise") {
+		int64_t E[N];
+		poly d;
+		std::array < ntt_pre, K > sp;
+
+		share_pre(sp, sh[0]);
+		partial_decrypt(d, E, sh[0], sp, eid, bct[0]);
+		TEST_ASSERT(memcmp(E, flood[0][0], sizeof(E)) == 0 && rq_equal(d, dpart[0][0]), end);
+		/* and a different one for another trustee, election or ciphertext */
+		uint8_t eid2[16];
+		memcpy(eid2, eid, 16);
+		eid2[3] ^= 4;
+		partial_decrypt(d, E, sh[0], sp, eid2, bct[0]);
+		TEST_ASSERT(memcmp(E, flood[0][0], sizeof(E)) != 0, end);
+		TEST_ASSERT(memcmp(flood[1][0], flood[0][0], sizeof(E)) != 0, end);
+		TEST_ASSERT(MSGS < 2 || memcmp(flood[0][1], flood[0][0], sizeof(E)) != 0, end);
+	} TEST_END;
+
+	TEST_ONCE("the flooding noise has mean 0 and width sigma_f") {
+		/* over all PARTIES * MSGS * N coefficients drawn: at MSGS = 10 the
+		 * standard errors are 1% of sigma_f (mean) and 0.7% (width) */
+		long double s1 = 0, s2 = 0, n = (long double) PARTIES * MSGS * N;
+		for (int j = 0; j < PARTIES; j++) {
+			for (int i = 0; i < MSGS; i++) {
+				for (int x = 0; x < N; x++) {
+					s1 += flood[j][i][x];
+					s2 += (long double) flood[j][i][x] * flood[j][i][x];
+				}
+			}
+		}
+		long double mean = s1 / n, sd = sqrtl(s2 / n - mean * mean);
+		flood_sd = (double) sd;
+		TEST_ASSERT(fabsl(mean) < 0.05L * SIGMA_F, end);
+		TEST_ASSERT(fabsl(sd / SIGMA_F - 1) < 0.03L, end);
+	} TEST_END;
+
+	TEST_ONCE("a partial decryption off by one is rejected") {
+		int n = std::min(DEC_BATCH, MSGS);
+		std::vector < poly > d(dread[0], dread[0] + n);
+		std::vector < uint8_t > pf;
+
+		d[n - 1].c[5] = rq_addc(d[n - 1].c[5], 1);
+		TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[0], bct, d.data(), n,
+				eid, 0, 0), end);
+		/* and cannot be proven */
+		TEST_ASSERT(!dec_prove(pf, pp, sh[0], bct, d.data(), flood[0], n, eid, 0, 0), end);
+	} TEST_END;
+
+	TEST_ONCE("flooding noise over B_E cannot be proven") {
+		static int64_t E[DEC_BATCH][N];
+		int n = std::min(DEC_BATCH, MSGS);
+		std::vector < poly > d(dpart[0], dpart[0] + n);
+		std::vector < uint8_t > pf;
+		std::array < ntt_pre, K > sp;
+		poly e;
+
+		/* raise E'_0[0] until ||E'_0||_2^2 = B_E^2 + 1 or more, with d_0
+		 * recomputed so that the equation holds and only the norm fails */
+		memcpy(E, flood[0], (size_t) n * sizeof(E[0]));
+		E[0][0] = 0;
+		i128 rest = l2sq128(E[0], N), room = FLOOD_L2SQ - rest;
+		int64_t x = (int64_t) sqrtl((long double) room);
+		while ((i128) x * x > room) {
+			x--;
+		}
+		while ((i128) (x + 1) * (x + 1) <= room) {
+			x++;
+		}
+		share_pre(sp, sh[0]);
+		E[0][0] = x + 1;
+		inner_pre(d[0], bct[0].u, sp);
+		rq_from_i64(e, E[0]);
+		rq_add(d[0], d[0], e);
+		TEST_ASSERT(l2sq128(E[0], N) > FLOOD_L2SQ, end);
+		TEST_ASSERT(!dec_prove(pf, pp, sh[0], bct, d.data(), E, n, eid, 0, 0), end);
+		/* and one just at the bound is proven and accepted */
+		E[0][0] = x;
+		inner_pre(d[0], bct[0].u, sp);
+		rq_from_i64(e, E[0]);
+		rq_add(d[0], d[0], e);
+		TEST_ASSERT(l2sq128(E[0], N) <= FLOOD_L2SQ, end);
+		TEST_ASSERT(dec_prove(pf, pp, sh[0], bct, d.data(), E, n, eid, 0, 0), end);
+		TEST_ASSERT(dec_verify(pf, pp, bread[0], bct, d.data(), n, eid, 0, 0), end);
+	} TEST_END;
+
+	TEST_ONCE("a decryption proof does not verify for another trustee") {
+		int n = std::min(DEC_BATCH, MSGS);
+		/* its own b_j and d's under another trustee's index */
+		TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[0], bct, dread[0], n,
+				eid, 1, 0), end);
+		/* trustee 1's b_j and d's under trustee 1's index */
+		TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[1], bct, dread[1], n,
+				eid, 1, 0), end);
+	} TEST_END;
+
+	TEST_ONCE("a decryption proof does not verify for another batch") {
+		int n = std::min(DEC_BATCH, MSGS);
+		/* the same entries under another batch index */
+		TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[0], bct, dread[0], n,
+				eid, 0, 1), end);
+		/* nor for the next batch's entries (if any) under its own index */
+		TEST_ASSERT(NB < 2 || !dec_verify(decproof[0][0], pp, bread[0],
+				&bct[DEC_BATCH], &dread[0][DEC_BATCH],
+				std::min(DEC_BATCH, MSGS - DEC_BATCH), eid, 0, 1), end);
+		/* nor for fewer entries of the same batch */
+		TEST_ASSERT(n < 2 || !dec_verify(decproof[0][0], pp, bread[0], bct,
+				dread[0], n - 1, eid, 0, 0), end);
+		/* nor in another election */
+		uint8_t eid2[16];
+		memcpy(eid2, eid, 16);
+		eid2[9] ^= 2;
+		TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[0], bct, dread[0], n,
+				eid2, 0, 0), end);
+	} TEST_END;
+
+	TEST_ONCE("a decryption proof does not verify for another ciphertext") {
+		int n = std::min(DEC_BATCH, MSGS);
+		std::vector < ct_t > c(bct, bct + n);
+		std::vector < poly > d(dread[0], dread[0] + n);
+		std::array < ntt_pre, K > sp;
+		int64_t E[N];
+		uint8_t m[N];
+		rand_t r;
+
+		/* a fresh ciphertext in place of the first, its partial decryption
+		 * honestly computed: a true statement, but not the one proven */
+		make_vote(m, 0);
+		sample_rand(r);
+		encrypt(c[0], pp, pk, r, m);
+		share_pre(sp, sh[0]);
+		partial_decrypt(d[0], E, sh[0], sp, eid, c[0]);
+		TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[0], c.data(), d.data(),
+				n, eid, 0, 0), end);
+		/* the first ciphertext with another v (not in the relation, only
+		 * in the context) */
+		c[0] = bct[0];
+		d[0] = dread[0][0];
+		c[0].v.c[0] = rq_addc(c[0].v.c[0], DELTA);
+		TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[0], c.data(), d.data(),
+				n, eid, 0, 0), end);
+		/* two entries swapped */
+		if (n >= 2) {
+			c[0] = bct[1];
+			c[1] = bct[0];
+			d[0] = dread[0][1];
+			d[1] = dread[0][0];
+			TEST_ASSERT(!dec_verify(decproof[0][0], pp, bread[0], c.data(),
+					d.data(), n, eid, 0, 0), end);
+		}
+	} TEST_END;
+
+	TEST_ONCE("a decryption entry with a byte appended is refused") {
+		int n = std::min(DEC_BATCH, MSGS);
+		std::vector < uint8_t > in = decentry[0][0], pf;
+		std::vector < poly > d(n);
+
+		in.push_back(0);
+		TEST_ASSERT(!get_dec(d.data(), n, pf, in) || !dec_verify(pf, pp, bread[0],
+				bct, d.data(), n, eid, 0, 0), end);
+		/* and one with a byte cut off */
+		in.resize(decentry[0][0].size() - 1);
+		TEST_ASSERT(!get_dec(d.data(), n, pf, in) || !dec_verify(pf, pp, bread[0],
+				bct, d.data(), n, eid, 0, 0), end);
+		/* and the entry as published still is accepted */
+		TEST_ASSERT(get_dec(d.data(), n, pf, decentry[0][0]) && dec_verify(pf, pp,
+				bread[0], bct, d.data(), n, eid, 0, 0), end);
 	} TEST_END;
 
 	printf("\n    %d voters, %d trustees, %d candidates; tally:", MSGS, PARTIES,
@@ -562,6 +820,31 @@ static void test(void) {
 	printf("    sizes, per trustee: H(b_j) %zu B; b_j %zu B; key proof %.1f B "
 			"(bound %zu B)\n", HASH_BYTES, key_bytes / PARTIES,
 			(double) keyproof_bytes / PARTIES, imp_proof_len(IMP_KEY));
+	printf("    threshold decryption, %d batch(es) of up to %d per trustee "
+			"(the last padded); flooding restarts %d (of %d); empirical width "
+			"of E' %.5g = %.4f sigma_f\n", NB, DEC_BATCH, flood_restarts,
+			PARTIES * MSGS, flood_sd, flood_sd / SIGMA_F);
+	for (int j = 0; j < PARTIES; j++) {
+		printf("    timing, trustee %d: partial decryptions %.3f ms per ballot; "
+				"prove %.2f s per batch, %.2f ms per ballot; verify %.2f s per "
+				"batch, %.2f ms per ballot\n", j, 1e3 * t_pdec[j] / MSGS,
+				t_dprove[j] / NB, 1e3 * t_dprove[j] / MSGS, t_dverify[j] / NB,
+				1e3 * t_dverify[j] / MSGS);
+	}
+	printf("    timing: combine and decode %.3f ms per ballot; whole-key "
+			"decryption (oracle) %.3f ms per ballot\n", 1e3 * t_combine / MSGS,
+			1e3 * t_dec / MSGS);
+	printf("    sizes, per trustee: partial decryption %zu B per ballot; proof "
+			"%.1f B per batch on average, %zu B at most (bound %zu B); per ballot "
+			"%.1f B + %.1f B = %.2f KB\n", POLY_BYTES,
+			(double) dec_proof_bytes / (PARTIES * NB), dec_proof_max,
+			imp_proof_len(IMP_DEC), (double) POLY_BYTES,
+			(double) dec_proof_bytes / (PARTIES * MSGS),
+			(POLY_BYTES + (double) dec_proof_bytes / (PARTIES * MSGS)) / 1000.0);
+	printf("    correctness: max ||eps||_inf = %lld = 2^%.2f; q/4 = %.0f = 2^%.2f "
+			"(%.4f%% of it); proven bound 2KR + R + 4 B_E = %.6g (R = 5 R1)\n",
+			(long long) eps_max, log2((double) eps_max), Q / 4.0, log2(Q / 4.0),
+			100.0 * eps_max / (Q / 4.0), 2 * KEY_K * MIX_R + MIX_R + 4.0 * FLOOD_BE);
   end:
 	return;
 }
@@ -571,7 +854,8 @@ int main(void) {
 	rq_init();
 	imp_lnp_setup();
 
-	printf("\n** Tests of the improved scheme, stage 1 (keys, ballots, decryption):\n\n");
+	printf("\n** Tests of the improved scheme, stages 1-2 (keys, ballots, "
+			"threshold decryption):\n\n");
 	test_arith();
 	test();
 	return test_failures() != 0;

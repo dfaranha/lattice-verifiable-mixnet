@@ -2,12 +2,13 @@
  * @file
  *
  * LaZer's LNP proofs for the improved scheme (src/improved/lnp.c): the
- * trustee's key proof and the voter's ballot proof, both linear relations
+ * trustee's key proof, the voter's ballot proof and the trustee's proof of a
+ * batch of partial decryptions, all linear relations
  *
  *   A w + t = 0 over R_q = Z_q[X]/(X^256 + 1), q = 78029075837,
  *
  * with norm conditions on parts of w, whose parameters lin-codegen.sage made
- * from lazer/improved_key.py and lazer/improved_ballot.py. The caller builds
+ * from lazer/improved_{key,ballot,dec}.py. The caller builds
  * A and t (src/improved/scheme.cpp); this file only hands them to LaZer. Ring
  * elements are passed as IMP_DEG coefficients, int64_t, centred mod q, an
  * element of A at index (row * cols + col) * IMP_DEG, of t at row * IMP_DEG,
@@ -33,18 +34,27 @@ extern "C" {
 /* Which relation. */
 enum imp_rel {
 	IMP_KEY = 0,		/* 7 x 14:  A s + e - b = 0, ||(s, e)||_2^2 <= IMP_KEY_L2SQ */
-	IMP_BALLOT = 1		/* 10 x 18: see lazer/improved_ballot.py */
+	IMP_BALLOT = 1,		/* 10 x 18: see lazer/improved_ballot.py */
+	IMP_DEC = 2			/* (7 + B) x (14 + B), B = IMP_DEC_BATCH: see lazer/improved_dec.py */
 };
+
+/* Partial decryptions proven together, one proof per batch of this many. */
+#define IMP_DEC_BATCH 	64
 
 /* The statement shapes, as the .py files declare them. */
 #define IMP_KEY_ROWS 	7
 #define IMP_KEY_COLS 	14
 #define IMP_BALLOT_ROWS 10
 #define IMP_BALLOT_COLS 18
+#define IMP_DEC_ROWS 	(7 + IMP_DEC_BATCH)
+#define IMP_DEC_COLS 	(14 + IMP_DEC_BATCH)
 
 /* The proven bounds, squared, as the .py files declare them. */
 #define IMP_KEY_L2SQ 	11498458LL
 #define IMP_RAND_L2SQ 	141774LL
+/* B_E, the exact l2 bound on each flooding term E' (its square, 2^64.36,
+ * does not fit 64 bits; lazer/improved_dec.py states B_E itself). */
+#define IMP_FLOOD_BE 	4870432825LL
 
 /* Initialise LaZer; call once. */
 void imp_lnp_setup(void);
@@ -68,6 +78,13 @@ int imp_verify(enum imp_rel rel, const uint8_t *proof, size_t len,
 /** SHAKE128 of the concatenation of n inputs, squeezed to outlen bytes. */
 void imp_shake128(uint8_t *out, size_t outlen, size_t n,
 		const uint8_t *const in[], const size_t inlen[]);
+
+/* SHAKE128 as a stream, for squeezing an amount not known in advance (the
+ * flooding noise): open absorbs the n inputs, read squeezes the next outlen
+ * bytes, close frees the state. */
+void *imp_shake128_open(size_t n, const uint8_t *const in[], const size_t inlen[]);
+void imp_shake128_read(void *st, uint8_t *out, size_t outlen);
+void imp_shake128_close(void *st);
 
 /**
  * A uniform element of Z_q[X]/(X^256 + 1) from SHAKE128(seed || i || j), by

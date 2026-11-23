@@ -5,8 +5,8 @@
  * relations are stated over R_q = Z_q[X]/(X^256 + 1) itself, which lin-codegen
  * lowers to LaZer's ring of degree 64 (R_q = R_64[X]/(X^4 - Y), witness
  * elements split into 4 each; norms and binarity are coefficient-wise, so
- * they carry over unchanged). The parameters are lazer/improved_key.h and
- * lazer/improved_ballot.h.
+ * they carry over unchanged). The parameters are lazer/improved_key.h,
+ * lazer/improved_ballot.h and lazer/improved_dec.h.
  */
 
 #include <stdlib.h>
@@ -15,12 +15,14 @@
 #include "lazer.h"
 #include "../../lazer/improved_key.h"
 #include "../../lazer/improved_ballot.h"
+#include "../../lazer/improved_dec.h"
 #include "improved/lnp.h"
 
 #define D 	IMP_DEG
 
 static const uint8_t ppseed_key[32] = "improved key proof, LaZer v1";
 static const uint8_t ppseed_ballot[32] = "improved ballot proof, LaZer v1";
+static const uint8_t ppseed_dec[32] = "improved decryption proof, v1";
 
 struct rel_info {
 	const lin_params_struct *params;
@@ -36,11 +38,16 @@ static struct rel_info info(enum imp_rel rel) {
 		r.ppseed = ppseed_key;
 		r.rows = IMP_KEY_ROWS;
 		r.cols = IMP_KEY_COLS;
-	} else {
+	} else if (rel == IMP_BALLOT) {
 		r.params = imp_ballot;
 		r.ppseed = ppseed_ballot;
 		r.rows = IMP_BALLOT_ROWS;
 		r.cols = IMP_BALLOT_COLS;
+	} else {
+		r.params = imp_dec;
+		r.ppseed = ppseed_dec;
+		r.rows = IMP_DEC_ROWS;
+		r.cols = IMP_DEC_COLS;
 	}
 	return r;
 }
@@ -138,6 +145,29 @@ void imp_shake128(uint8_t *out, size_t outlen, size_t n,
 	}
 	shake128_squeeze(st, out, outlen);
 	shake128_clear(st);
+}
+
+void *imp_shake128_open(size_t n, const uint8_t *const in[],
+		const size_t inlen[]) {
+	shake128_state_ptr st = malloc(sizeof(shake128_state_struct));
+
+	if (st == NULL) {
+		abort();
+	}
+	shake128_init(st);
+	for (size_t i = 0; i < n; i++) {
+		shake128_absorb(st, in[i], inlen[i]);
+	}
+	return st;
+}
+
+void imp_shake128_read(void *st, uint8_t *out, size_t outlen) {
+	shake128_squeeze((shake128_state_ptr) st, out, outlen);
+}
+
+void imp_shake128_close(void *st) {
+	shake128_clear((shake128_state_ptr) st);
+	free(st);
 }
 
 void imp_xof_poly(uint64_t out[IMP_DEG], const uint8_t seed[32], uint8_t i,

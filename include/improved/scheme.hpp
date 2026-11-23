@@ -1,22 +1,25 @@
 /**
  * @file
  *
- * The improved [ABGS23] scheme, stage 1: MLWE (Regev-style) encryption over
- * R_q^7, R_q = Z_q[X]/(X^256 + 1), key generation without a dealer, and the
- * voter's verifiable encryption (pq-evoting-sok/improved-scheme/
- * improved-scheme.tex, "Key generation (no dealer)" and "Casting"), with the
- * parameters of the plain-LNP stack without return codes (params.sage
+ * The improved [ABGS23] scheme, stages 1 and 2: MLWE (Regev-style) encryption
+ * over R_q^7, R_q = Z_q[X]/(X^256 + 1), key generation without a dealer, the
+ * voter's verifiable encryption and threshold decryption with flooding
+ * (pq-evoting-sok/improved-scheme/improved-scheme.tex, "Key generation (no
+ * dealer)", "Casting", "Decryption and tally" and "Without LaBRADOR"), with
+ * the parameters of the plain-LNP stack without return codes (params.sage
  * --proofs lnp --no-return-codes, results/params_no_rc.md):
  *
  *   N = 256, k = 7, q = 78029075837, sigma_s = 107.073 (shares sigma_s / 2),
- *   sigma_r = 4.7322, R1 = 376.53, K = 6781.9.
+ *   sigma_r = 4.7322, R1 = 376.53, K = 6781.9, sigma_f = 1.80475e8,
+ *   B_E = 4870432825 (exact l2).
  *
  *   pk     b = sum_j b_j, b_j = A s_j + e_j, A = XOF(rho) in R_q^{7 x 7}
  *   ct     u = A^T r2 + r1, v = <b, r2> + r0 + Delta m, Delta = round(q / 2)
- *   dec    v - <u, s> = Delta m + eps, each coefficient 0 in (-q/4, q/4)
+ *   d_j    <u, s_j> + E'_j, E'_j <- D_{sigma_f}^N from PRF(kappa_j, eid || c),
+ *          again while ||E'_j||_2 > B_E; no rounding
+ *   dec    v - sum_j d_j = Delta m + eps, each coefficient 0 in (-q/4, q/4)
  *
- * Decryption here uses the whole key s = sum_j s_j, for testing only; the
- * trustees' partial decryptions are stage 2.
+ * decrypt() uses the whole key s = sum_j s_j and is kept as a test oracle.
  */
 
 #ifndef IMPROVED_SCHEME_HPP
@@ -44,6 +47,18 @@ static_assert(KEY_L2SQ <= (KEY_K / 2) * (KEY_K / 2)
 		&& KEY_L2SQ + 1 > (KEY_K / 2) * (KEY_K / 2), "KEY_L2SQ is floor((K/2)^2)");
 static_assert(RAND_L2SQ <= R1 * R1 && RAND_L2SQ + 1 > R1 * R1,
 		"RAND_L2SQ is floor(R1^2)");
+/* The flooding width and the bound on E' (params.sage, scheme(k = 7, ks =
+ * 32), lnp stack, printed to full precision): sigma_f = max of conditions (2)
+ * and (4), B_E = ceil(rho sigma_f), rho = 26.98668 the l2 tail for 2^-128 over
+ * the election. Correctness: 2 K R + R + 4 B_E <= q/4 (R = 5 R1). */
+static constexpr double SIGMA_F = 180475451.60137343;
+static constexpr int64_t FLOOD_BE = IMP_FLOOD_BE;
+static constexpr i128 FLOOD_L2SQ = (i128) FLOOD_BE * FLOOD_BE;
+static constexpr double MIX_R = 5 * R1;
+static_assert(2 * KEY_K * MIX_R + MIX_R + 4.0 * FLOOD_BE <= Q / 4.0,
+		"decryption never fails: 2KR + R + 4 B_E <= q/4");
+/* Partial decryptions per proof. */
+static constexpr int DEC_BATCH = IMP_DEC_BATCH;
 /* Ring elements of the randomness (r2, r1, r0). */
 static constexpr int NR = 2 * K + 1;
 
@@ -58,10 +73,11 @@ struct params_t {
 	matrix A;				/* A, NTT domain */
 };
 
-/** A trustee's key share and its public b_j. */
+/** A trustee's key share, its public b_j and its PRF key (never published). */
 struct share_t {
 	int64_t s[K][N], e[K][N];
 	vec b;
+	uint8_t kappa[32];
 };
 
 /** The public key b, with its NTT for encryption. */
@@ -83,8 +99,8 @@ struct ct_t {
 void setup(params_t & pp, const uint8_t rho[32]);
 
 /* Key generation. keygen_share samples (s_j, e_j) from D_{sigma_s/2},
- * again while ||(s_j, e_j)||_2^2 > KEY_L2SQ, and computes b_j; returns the
- * number of restarts. */
+ * again while ||(s_j, e_j)||_2^2 > KEY_L2SQ, computes b_j and draws kappa_j
+ * from the operating system; returns the number of restarts. */
 int keygen_share(share_t & sh, const params_t & pp);
 /** H(b_j), bound to the election and the trustee. */
 void key_commit(uint8_t h[HASH_BYTES], const vec & b, const uint8_t eid[16], int j);
@@ -117,6 +133,53 @@ bool ballot_verify(const std::vector < uint8_t > &proof, const params_t & pp,
 		const pubkey_t & pk, const ct_t & c, int ncand, const uint8_t *ctx,
 		size_t ctxlen);
 
+/* ---------------------------------------------------------------------- */
+/* Threshold decryption                                                   */
+/* ---------------------------------------------------------------------- */
+
+/** ||x||_2^2 over 128 bits. */
+i128 l2sq128(const int64_t *x, size_t n);
+
+/**
+ * E'_{j,c} from PRF(kappa_j, eid || c): D_{sigma_f}^N, again (from the same
+ * stream) while ||E'||_2 > B_E (src/improved/flood.cpp). Returns the restarts.
+ */
+int flood_noise(int64_t E[N], const uint8_t kappa[32], const uint8_t eid[16],
+		const ct_t & c);
+
+/** s_j in the NTT domain, for partial decryptions. */
+void share_pre(std::array < ntt_pre, K > &r, const share_t & sh);
+
+/** d = <u, s_j> + E'_{j,c}, with E' (the witness of the proof) in E. */
+int partial_decrypt(poly & d, int64_t E[N], const share_t & sh,
+		const std::array < ntt_pre, K > &sh_pre, const uint8_t eid[16],
+		const ct_t & c);
+
+/**
+ * The proof of one batch of n <= DEC_BATCH partial decryptions of trustee j:
+ *
+ *   b_j = A s_j + e_j,            ||(s_j, e_j)||_2^2 <= KEY_L2SQ,
+ *   <u_i, s_j> + E'_i = d_i,      ||E'_i||_2 <= B_E,     i < n,
+ *
+ * one LNP statement (lazer/improved_dec.py) bound to (eid, j, batch, n) and a
+ * hash of the batch's ciphertexts (u, v) and partial decryptions. A batch of
+ * n < DEC_BATCH is padded with u_i = 0, d_i = 0, E'_i = 0, which prover and
+ * verifier fill in alike. Refuses (false, no proof) if the witness does not
+ * satisfy the statement.
+ */
+bool dec_prove(std::vector < uint8_t > &proof, const params_t & pp,
+		const share_t & sh, const ct_t * c, const poly * d,
+		const int64_t (*E)[N], int n, const uint8_t eid[16], int j, int batch);
+bool dec_verify(const std::vector < uint8_t > &proof, const params_t & pp,
+		const vec & bj, const ct_t * c, const poly * d, int n,
+		const uint8_t eid[16], int j, int batch);
+
+/**
+ * w = v - sum_j d_j, decoded coefficient by coefficient (0 in (-q/4, q/4), 1
+ * otherwise). Returns ||w - Delta m||_inf, the decryption noise.
+ */
+int64_t combine(uint8_t m[N], const ct_t & c, const poly * d, int parties);
+
 /* Decryption with the whole key s = sum_j s_j (testing only). */
 void decrypt(uint8_t m[N], const ct_t & c, const std::array < ntt_pre, K > &sh);
 /** The candidate a plaintext votes for, -1 for blank, -2 if not a vote. */
@@ -139,6 +202,12 @@ bool get_ballot(ct_t & c, std::vector < uint8_t > &proof,
 void put_key(std::vector < uint8_t > &out, const vec & b,
 		const std::vector < uint8_t > &proof);
 bool get_key(vec & b, std::vector < uint8_t > &proof,
+		const std::vector < uint8_t > &in);
+
+/** A trustee's batch as published: its n partial decryptions, then the proof. */
+void put_dec(std::vector < uint8_t > &out, const poly * d, int n,
+		const std::vector < uint8_t > &proof);
+bool get_dec(poly * d, int n, std::vector < uint8_t > &proof,
 		const std::vector < uint8_t > &in);
 
 }                               /* namespace imp */

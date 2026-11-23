@@ -1,12 +1,16 @@
 /**
  * @file
  *
- * The improved scheme, stage 1 (include/improved/scheme.hpp): keys, ballots,
- * their LNP statements, decryption with the whole key, and bytes.
+ * The improved scheme (include/improved/scheme.hpp): keys, ballots, partial
+ * decryptions, their LNP statements, combining, decryption with the whole key
+ * (a test oracle), and bytes. The flooding noise is src/improved/flood.cpp.
  */
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <gmp.h>
+#include <sys/random.h>
 
 #include "improved/scheme.hpp"
 
@@ -78,6 +82,10 @@ int keygen_share(share_t & sh, const params_t & pp) {
 		restarts++;
 	}
 	key_compute(sh.b, pp, sh.s, sh.e);
+	if (getrandom(sh.kappa, sizeof(sh.kappa), 0) != (ssize_t) sizeof(sh.kappa)) {
+		fprintf(stderr, "ERROR: could not read entropy\n");
+		abort();
+	}
 	return restarts;
 }
 
@@ -322,6 +330,179 @@ bool ballot_verify(const std::vector < uint8_t > &proof, const params_t & pp,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Threshold decryption                                                   */
+/* ---------------------------------------------------------------------- */
+
+void share_pre(std::array < ntt_pre, K > &r, const share_t & sh) {
+	vec s;
+	vec_from_i64(s, sh.s);
+	vec_pre(r, s);
+}
+
+int partial_decrypt(poly & d, int64_t E[N], const share_t & sh,
+		const std::array < ntt_pre, K > &sh_pre, const uint8_t eid[16],
+		const ct_t & c) {
+	poly e;
+	int restarts = flood_noise(E, sh.kappa, eid, c);
+
+	inner_pre(d, c.u, sh_pre);
+	rq_from_i64(e, E);
+	rq_add(d, d, e);
+	return restarts;
+}
+
+/* The decryption statement over R_q, witness (s_j, e_j, E'_0, ..., E'_{B-1}):
+ *
+ *   rows 0..6       A s_j + e_j - b_j = 0
+ *   row 7 + i       <u_i, s_j> + E'_i - d_i = 0, i < B
+ *
+ * entries i >= n padded with u_i = 0, d_i = 0. */
+static void dec_statement(std::vector < int64_t > &A, std::vector < int64_t > &t,
+		const params_t & pp, const vec & bj, const ct_t * c, const poly * d,
+		int n) {
+	const int cols = IMP_DEC_COLS;
+	auto at = [&](int row, int col) { return &A[((size_t) row * cols + col) * N]; };
+
+	A.assign((size_t) IMP_DEC_ROWS * cols * N, 0);
+	t.assign((size_t) IMP_DEC_ROWS * N, 0);
+	for (int i = 0; i < K; i++) {
+		for (int j = 0; j < K; j++) {
+			rq_to_i64(at(i, j), pp.a[i][j]);
+		}
+		at(i, K + i)[0] = 1;
+		for (int x = 0; x < N; x++) {
+			t[(size_t) i * N + x] = rq_centre(rq_subc(0, bj[i].c[x]));
+		}
+	}
+	for (int i = 0; i < DEC_BATCH; i++) {
+		at(K + i, 2 * K + i)[0] = 1;
+		if (i >= n) {
+			continue;
+		}
+		for (int j = 0; j < K; j++) {
+			rq_to_i64(at(K + i, j), c[i].u[j]);
+		}
+		for (int x = 0; x < N; x++) {
+			t[(size_t) (K + i) * N + x] = rq_centre(rq_subc(0, d[i].c[x]));
+		}
+	}
+}
+
+/* The context of a decryption proof: the election, the trustee, the batch,
+ * the number of entries and a hash of the batch's ciphertexts (u, v) and
+ * partial decryptions, in their canonical bytes. */
+#define DEC_CTX_BYTES 	(16 + 16 + 4 + 4 + 4 + HASH_BYTES)
+static void dec_ctx(uint8_t ctx[DEC_CTX_BYTES], const ct_t * c,
+		const poly * d, int n, const uint8_t eid[16], int j, int batch) {
+	static const uint8_t label[] = "improved/dec/batch";
+	std::vector < uint8_t > bytes;
+	uint32_t w[3] = { (uint32_t) j, (uint32_t) batch, (uint32_t) n };
+
+	memcpy(ctx, "improved/dec/---", 16);
+	memcpy(ctx + 16, eid, 16);
+	for (int k = 0; k < 3; k++) {
+		for (int b = 0; b < 4; b++) {
+			ctx[32 + 4 * k + b] = (uint8_t) (w[k] >> (8 * b));
+		}
+	}
+	for (int i = 0; i < n; i++) {
+		put_vec(bytes, c[i].u);
+		put_poly(bytes, c[i].v);
+		put_poly(bytes, d[i]);
+	}
+	const uint8_t *in[] = { label, bytes.data() };
+	const size_t len[] = { sizeof(label) - 1, bytes.size() };
+	imp_shake128(ctx + 44, HASH_BYTES, 2, in, len);
+}
+
+bool dec_prove(std::vector < uint8_t > &proof, const params_t & pp,
+		const share_t & sh, const ct_t * c, const poly * d,
+		const int64_t (*E)[N], int n, const uint8_t eid[16], int j, int batch) {
+	std::vector < int64_t > A, t, w((size_t) IMP_DEC_COLS * N, 0);
+	std::array < ntt_pre, K > sh_pre;
+	uint8_t ctx[DEC_CTX_BYTES];
+	vec b;
+	size_t len;
+
+	/* LaZer's prover does not check the statement: refuse a false one. */
+	if (n < 1 || n > DEC_BATCH) {
+		return false;
+	}
+	if (l2sq(&sh.s[0][0], K * N) + l2sq(&sh.e[0][0], K * N) > KEY_L2SQ) {
+		return false;
+	}
+	key_compute(b, pp, sh.s, sh.e);
+	for (int i = 0; i < K; i++) {
+		if (!rq_equal(b[i], sh.b[i])) {
+			return false;
+		}
+	}
+	share_pre(sh_pre, sh);
+	for (int i = 0; i < n; i++) {
+		poly di, e;
+
+		if (l2sq128(E[i], N) > FLOOD_L2SQ) {
+			return false;
+		}
+		inner_pre(di, c[i].u, sh_pre);
+		rq_from_i64(e, E[i]);
+		rq_add(di, di, e);
+		if (!rq_equal(di, d[i])) {
+			return false;
+		}
+	}
+	dec_statement(A, t, pp, sh.b, c, d, n);
+	dec_ctx(ctx, c, d, n, eid, j, batch);
+	memcpy(&w[0], &sh.s[0][0], sizeof(sh.s));
+	memcpy(&w[(size_t) K * N], &sh.e[0][0], sizeof(sh.e));
+	for (int i = 0; i < n; i++) {
+		memcpy(&w[(size_t) (2 * K + i) * N], E[i], N * sizeof(int64_t));
+	}
+	proof.resize(imp_proof_len(IMP_DEC));
+	imp_prove(IMP_DEC, proof.data(), &len, A.data(), t.data(), w.data(), ctx,
+			sizeof(ctx));
+	proof.resize(len);
+	return true;
+}
+
+bool dec_verify(const std::vector < uint8_t > &proof, const params_t & pp,
+		const vec & bj, const ct_t * c, const poly * d, int n,
+		const uint8_t eid[16], int j, int batch) {
+	std::vector < int64_t > A, t;
+	uint8_t ctx[DEC_CTX_BYTES];
+
+	if (n < 1 || n > DEC_BATCH) {
+		return false;
+	}
+	dec_statement(A, t, pp, bj, c, d, n);
+	dec_ctx(ctx, c, d, n, eid, j, batch);
+	return imp_verify(IMP_DEC, proof.data(), proof.size(), A.data(), t.data(),
+			ctx, sizeof(ctx)) == 1;
+}
+
+/* 1 if the centred coefficient x lies outside (-q/4, q/4). */
+static inline uint8_t decode(uint64_t x) {
+	int64_t y = rq_centre(x);
+	uint64_t a = (uint64_t) (y < 0 ? -y : y);
+	return 4 * a < Q ? 0 : 1;
+}
+
+int64_t combine(uint8_t m[N], const ct_t & c, const poly * d, int parties) {
+	poly w = c.v;
+	int64_t eps = 0;
+
+	for (int j = 0; j < parties; j++) {
+		rq_sub(w, w, d[j]);
+	}
+	for (int i = 0; i < N; i++) {
+		m[i] = decode(w.c[i]);
+		int64_t e = rq_centre(m[i] ? rq_subc(w.c[i], DELTA) : w.c[i]);
+		eps = std::max(eps, e < 0 ? -e : e);
+	}
+	return eps;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Decryption with the whole key                                          */
 /* ---------------------------------------------------------------------- */
 
@@ -331,10 +512,7 @@ void decrypt(uint8_t m[N], const ct_t & c, const std::array < ntt_pre, K > &sh) 
 	inner_pre(w, c.u, sh);
 	rq_sub(w, c.v, w);
 	for (int i = 0; i < N; i++) {
-		/* 0 if the centred value lies in (-q/4, q/4), i.e. |x| < q/4. */
-		int64_t x = rq_centre(w.c[i]);
-		uint64_t a = (uint64_t) (x < 0 ? -x : x);
-		m[i] = 4 * a < Q ? 0 : 1;
+		m[i] = decode(w.c[i]);
 	}
 }
 
@@ -426,6 +604,27 @@ bool get_key(vec & b, std::vector < uint8_t > &proof,
 
 	if (!get_vec(b, p, end)) {
 		return false;
+	}
+	proof.assign(p, end);
+	return true;
+}
+
+void put_dec(std::vector < uint8_t > &out, const poly * d, int n,
+		const std::vector < uint8_t > &proof) {
+	for (int i = 0; i < n; i++) {
+		put_poly(out, d[i]);
+	}
+	out.insert(out.end(), proof.begin(), proof.end());
+}
+
+bool get_dec(poly * d, int n, std::vector < uint8_t > &proof,
+		const std::vector < uint8_t > &in) {
+	const uint8_t *p = in.data(), *end = in.data() + in.size();
+
+	for (int i = 0; i < n; i++) {
+		if (!get_poly(d[i], p, end)) {
+			return false;
+		}
 	}
 	proof.assign(p, end);
 	return true;
