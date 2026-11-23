@@ -1867,6 +1867,20 @@ five balanced-ternary digits, `x = sum_k 3^k x_k`, every digit in `{-1, 0, 1}`:
 past an l2 norm too, but the bound `R` of 14.2 uses only the proven l_inf,
 `R = R1 + 4 * 121 sqrt(3N)`.
 
+**Why not the relaxed `Pi_BND` instead.** The proof of re-encryption is 204 KiB
+a vote and mix server at `MSGS = 1000`, and the amortized `Pi_BND` of the
+decryption would prove the same relation in about a twentieth of that. Nothing
+needs the bound to be exact for decryption to be correct: `K R` is `2^28`
+against the trustees' `4 * 2^56.31`. But `R` is also what the hints of 14.1
+are bounded by. The randomness of the decrypted ciphertext is the coefficient
+of every trustee's hint on the key, a malicious mix server picks its share of it
+up to whatever the proof lets through, and condition (2) sizes `sigma_f` for
+`B1 = N R^2`. A relaxed amortized proof extracts about `sqrt(TAU NTI N)` times
+the honest norm, and `scripts/flooding_params.py --reenc bnd` gives `R = 2^37.2`,
+`sigma_f = 2^55.75`, `q = 2^81.76` and 149 bits for the key after its hints. So
+the re-encryption bound has to be exact, or nearly, wherever the noise is sized
+by hints rather than by drowning; the same holds of the ballot proof's l2 bound.
+
 ### 14.5 What is not covered
 
 - The bit of 14.2 is argued by guessing, not inside the hint analysis.

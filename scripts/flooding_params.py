@@ -31,7 +31,7 @@ Decryption is then correct, whatever the trustees do, when
 
     p (K R + R + PARTIES * 2 sqrt(2N) sigma-hat) + p / 2 < q / 2.
 
-Usage:  python3 scripts/flooding_params.py [--voters 200000] [--reenc l2|linf]
+Usage:  python3 scripts/flooding_params.py [--voters 200000] [--reenc l2|linf|bnd]
 The lattice estimator is looked up in $LATTICE_ESTIMATOR, then in
 ../karuta-voting/third_party/lattice-estimator; results are cached in
 scripts/flooding_cache.json.
@@ -185,6 +185,10 @@ def scheme(a, ks):
         Tp = (3 ** D - 1) // 2                  # what Pi_SMALL proves on the digits
         if a.reenc == "l2":                     # every re-encryption proven to l2 <= R1
             R = (1 + a.mixers) * R1
+        elif a.reenc == "bnd":                  # relaxed Pi_BND on (rho, e1, e2): what it extracts;
+            # R is also the hints' coefficient norm (B1), so this costs 21 bits of q
+            hat = 0.954 * T * N * math.sqrt(NR * a.nti * a.tau / 2)
+            R = R1 + a.mixers * 2 * math.sqrt(2 * N) * hat * math.sqrt(NR)
         else:                                   # Pi_SMALL proves only l_inf <= Tp
             R = R1 + a.mixers * Tp * math.sqrt(NR * N)
         B1 = N * R ** 2
@@ -221,7 +225,7 @@ def main():
     ap.add_argument("--nti", type=int, default=130, help="Pi_BND challenge columns")
     ap.add_argument("--c-rej", type=float, default=1.0,
                     help="sigma-hat / ||S'C'|| (1 with the halfspace test; 0.954 at M = sqrt 3)")
-    ap.add_argument("--reenc", choices=("l2", "linf"), default="linf",
+    ap.add_argument("--reenc", choices=("l2", "linf", "bnd"), default="linf",
                     help="what the proof of re-encryption bounds")
     a = ap.parse_args()
 
