@@ -40,7 +40,7 @@ LAZER_LIBS = $(LAZER_LIB) $(HEXL_LIB) -lmpfr -lgmp -lstdc++
 CCFLAGS  = -O3 -march=native -mtune=native -Wall -Wextra -ggdb -I include -I $(LAZER)
 
 OBJ      = obj
-BIN      = bdlop bgv shuffle pismall pibnd voting
+BIN      = bdlop bgv shuffle pismall pibnd voting improved
 
 # The objects bake MSGS, SIZE and the amortization parameters in, and make has
 # no way to notice that CONFIG changed since they were built: it compares
@@ -180,6 +180,26 @@ pismall: src/pismall.cpp $(OBJ)/bdlop-size3.o $(COMMON) $(BLAKE3) $(STAMP)
 pibnd: src/pibnd.cpp $(OBJ)/sample_z_small.o $(OBJ)/sample_z_large.o $(COMMON) $(BLAKE3) $(STAMP)
 	$(CPP) $(CFLAGS) -DMAIN src/pibnd.cpp $(OBJ)/sample_z_small.o \
 		$(OBJ)/sample_z_large.o $(COMMON) $(BLAKE3) -o $@ $(LIBS)
+
+# The improved [ABGS23] scheme (PLAN-IMPROVED.md), a different scheme from the
+# BGV mix-net above and a binary of its own: MLWE over Z_q[X]/(X^256 + 1),
+# q = 78029075837, rank 7 (src/improved/, include/improved/). Its LNP proofs
+# go through LaZer like the ballot proof above (src/improved/lnp.c, C), with
+# parameters generated from lazer/improved_key.py and lazer/improved_ballot.py
+# by LaZer's lin-codegen.sage. It needs neither FLINT nor BLAKE3.
+IMP_OBJ  = $(OBJ)/improved-rq.o $(OBJ)/improved-scheme.o $(OBJ)/improved-lnp.o
+
+$(OBJ)/improved-%.o: src/improved/%.cpp $(STAMP) | $(OBJ)
+	$(CPP) $(CFLAGS) -c $< -o $@
+
+$(OBJ)/improved-lnp.o: src/improved/lnp.c include/improved/lnp.h \
+		lazer/improved_key.h lazer/improved_ballot.h $(LAZER_LIB) | $(OBJ)
+	$(CC) $(CCFLAGS) -c $< -o $@
+
+improved: src/improved/improved.cpp $(IMP_OBJ) $(OBJ)/sample_z_small.o \
+		$(COMMON) $(STAMP)
+	$(CPP) $(CFLAGS) src/improved/improved.cpp $(IMP_OBJ) \
+		$(OBJ)/sample_z_small.o $(COMMON) -o $@ $(LIBS) $(LAZER_LIBS)
 
 clean:
 	rm -rf $(OBJ) $(BIN)

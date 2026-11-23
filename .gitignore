@@ -6,6 +6,7 @@ shuffle
 pismall
 pibnd
 voting
+/improved
 *.o
 *.d
 

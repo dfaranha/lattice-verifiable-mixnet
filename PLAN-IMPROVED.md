@@ -36,7 +36,29 @@ different scheme.*
 
 | # | Stage | Work |
 |---|---|---|
-| 1 | Encryption, keys, ballots | MLWE arithmetic for N = 256 and this q; key generation without a dealer (commit to H(b_j), reveal b_j, LNP proof of b_j = A s_j + e_j with norm <= K/2); voter encryption with Gaussian randomness rejected at R1; the LaZer ballot proof (exact l2 on r, binary m), bound to (eid, voter, u, v) |
+| 1 | Encryption, keys, ballots **(done, see below)** | MLWE arithmetic for N = 256 and this q; key generation without a dealer (commit to H(b_j), reveal b_j, LNP proof of b_j = A s_j + e_j with norm <= K/2); voter encryption with Gaussian randomness rejected at R1; the LaZer ballot proof (exact l2 on r, binary m), bound to (eid, voter, u, v) |
 | 2 | Decryption | E' from a PRF keyed per server, rejected at ||E'||_2 <= B_E; partial decryptions; LNP proofs in batches of 64 (share relation, its norm, the decryption equation, exact l2 on E'); combining and decoding |
 | 3 | Mixing | re-encryption with LNP exact-l2 bounds; the grand-product shuffle argument over Z_q (7 repetitions, ciphertexts compressed to scalars, running products); batches of 64 |
 | 4 | Tests and measurements | attack tests as in the other codebases; 64/256/1000 votes on alice |
+
+## Stage 1: done (2026-11-23)
+
+`make improved` (`make CONFIG="-DMSGS=... -DNCAND=..." improved`), a binary of its own:
+`src/improved/{rq,scheme,lnp,improved}.*`, `include/improved/`, LaZer parameters
+`lazer/improved_{key,ballot}.{py,h,log}` (lin-codegen, `DELTA_TARGET = 1.0036`).
+
+- R_q: CRT to two 62-bit NTT primes (q = 5 mod 8 has no NTT), tested against schoolbook and GMP.
+  A = SHAKE128("improved/A" || rho || i || j), 37-bit rejection. Ring elements packed in base q,
+  1158 B each.
+- Parameters from `params.sage` (`scheme(k = 7, ks = 32)`, `--proofs lnp --no-return-codes`) at full
+  precision; proven bounds KEY_L2SQ = floor((K/2)^2) = 11498458, RAND_L2SQ = floor(R1^2) = 141774.
+  The note's "2k + 1 = 13" is for k = 6: here r has 15 ring elements (R1 = e^(1/4) sigma_r sqrt(15 N)).
+- Ballot proof: one LNP statement over R_q (lowered by lin-codegen to degree 64), witness
+  (r2, r1, r0, m, m', u'), rows u, v, m - u' = 0, X^(256 - NCAND) m - m' = 0; m, m' binary,
+  ||u'||_2 <= 1: m is X^j for j < NCAND or blank (the vote for candidate j sets bit j).
+  Context: (eid, voter). Key proof context: (eid, trustee); H(b_j) bound to (eid, j).
+- Sizes at 128-bit LNP (DELTA 1.0036): ballot proof 35.9 KB measured (lin-codegen 36.34 KiB bound),
+  key proof 36.1 KB (36.39 KiB); the note's 33.24 / 34.32 KB are lin-codegen at LaZer's default
+  DELTA 1.0044 (~102 bits) without the one-hot rows (reproduced: 32.46 / 33.52 KiB; at 1.0036 the
+  note's ballot relation is 34.69 KiB, so one-hot costs 1.65 KiB). Ciphertext 9264 B.
+- Decryption with the whole key (testing only), tally checked. Stage 2 replaces it.

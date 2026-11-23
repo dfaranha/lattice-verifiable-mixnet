@@ -1,0 +1,168 @@
+/**
+ * @file
+ *
+ * LaZer's LNP proofs for the improved scheme (include/improved/lnp.h). The
+ * relations are stated over R_q = Z_q[X]/(X^256 + 1) itself, which lin-codegen
+ * lowers to LaZer's ring of degree 64 (R_q = R_64[X]/(X^4 - Y), witness
+ * elements split into 4 each; norms and binarity are coefficient-wise, so
+ * they carry over unchanged). The parameters are lazer/improved_key.h and
+ * lazer/improved_ballot.h.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "lazer.h"
+#include "../../lazer/improved_key.h"
+#include "../../lazer/improved_ballot.h"
+#include "improved/lnp.h"
+
+#define D 	IMP_DEG
+
+static const uint8_t ppseed_key[32] = "improved key proof, LaZer v1";
+static const uint8_t ppseed_ballot[32] = "improved ballot proof, LaZer v1";
+
+struct rel_info {
+	const lin_params_struct *params;
+	const uint8_t *ppseed;
+	unsigned rows, cols;
+};
+
+static struct rel_info info(enum imp_rel rel) {
+	struct rel_info r;
+
+	if (rel == IMP_KEY) {
+		r.params = imp_key;
+		r.ppseed = ppseed_key;
+		r.rows = IMP_KEY_ROWS;
+		r.cols = IMP_KEY_COLS;
+	} else {
+		r.params = imp_ballot;
+		r.ppseed = ppseed_ballot;
+		r.rows = IMP_BALLOT_ROWS;
+		r.cols = IMP_BALLOT_COLS;
+	}
+	return r;
+}
+
+void imp_lnp_setup(void) {
+	lazer_init();
+}
+
+size_t imp_proof_len(enum imp_rel rel) {
+	return lin_params_get_prooflen(info(rel).params);
+}
+
+static void set_poly(poly_ptr p, const int64_t *c) {
+	for (int k = 0; k < D; k++) {
+		int_set_i64(poly_get_coeff(p, k), c[k]);
+	}
+}
+
+static void set_statement(polymat_t A, polyvec_t t, const int64_t *a,
+		const int64_t *tt, unsigned rows, unsigned cols) {
+	for (unsigned i = 0; i < rows; i++) {
+		for (unsigned j = 0; j < cols; j++) {
+			set_poly(polymat_get_elem(A, i, j), a + ((size_t) i * cols + j) * D);
+		}
+		set_poly(polyvec_get_elem(t, i), tt + (size_t) i * D);
+	}
+}
+
+int imp_prove(enum imp_rel rel, uint8_t *proof, size_t *len, const int64_t *a,
+		const int64_t *tt, const int64_t *w, const uint8_t *ctx, size_t ctxlen) {
+	struct rel_info r = info(rel);
+	lin_prover_state_t P;
+	polymat_t A;
+	polyvec_t t, W;
+	INT_T(q, 1);
+
+	int_set_i64(q, IMP_Q);
+	POLYRING_T(Rq, q, D);
+	polymat_alloc(A, Rq, r.rows, r.cols);
+	polyvec_alloc(t, Rq, r.rows);
+	polyvec_alloc(W, Rq, r.cols);
+	set_statement(A, t, a, tt, r.rows, r.cols);
+	polyvec_set_coeffvec_i64(W, w);
+
+	*len = imp_proof_len(rel);
+	lin_prover_init(P, r.ppseed, r.params);
+	lin_prover_set_statement(P, A, t);
+	lin_prover_set_witness(P, W);
+	lin_prover_prove_ctx(P, proof, len, NULL, ctx, ctxlen);
+	lin_prover_clear(P);
+
+	polymat_free(A);
+	polyvec_free(t);
+	polyvec_free(W);
+	return 1;
+}
+
+int imp_verify(enum imp_rel rel, const uint8_t *proof, size_t len,
+		const int64_t *a, const int64_t *tt, const uint8_t *ctx, size_t ctxlen) {
+	struct rel_info r = info(rel);
+	lin_verifier_state_t V;
+	polymat_t A;
+	polyvec_t t;
+	size_t used = len;
+	int ok;
+	INT_T(q, 1);
+
+	/* The encoding's length varies; imp_proof_len bounds it. */
+	if (len == 0 || len > imp_proof_len(rel)) {
+		return 0;
+	}
+	int_set_i64(q, IMP_Q);
+	POLYRING_T(Rq, q, D);
+	polymat_alloc(A, Rq, r.rows, r.cols);
+	polyvec_alloc(t, Rq, r.rows);
+	set_statement(A, t, a, tt, r.rows, r.cols);
+
+	lin_verifier_init(V, r.ppseed, r.params);
+	lin_verifier_set_statement(V, A, t);
+	ok = lin_verifier_verify_ctx(V, proof, &used, ctx, ctxlen) && used == len;
+	lin_verifier_clear(V);
+
+	polymat_free(A);
+	polyvec_free(t);
+	return ok;
+}
+
+void imp_shake128(uint8_t *out, size_t outlen, size_t n,
+		const uint8_t *const in[], const size_t inlen[]) {
+	shake128_state_t st;
+
+	shake128_init(st);
+	for (size_t i = 0; i < n; i++) {
+		shake128_absorb(st, in[i], inlen[i]);
+	}
+	shake128_squeeze(st, out, outlen);
+	shake128_clear(st);
+}
+
+void imp_xof_poly(uint64_t out[IMP_DEG], const uint8_t seed[32], uint8_t i,
+		uint8_t j) {
+	static const uint8_t label[] = "improved/A";
+	const uint64_t mask = (1ULL << 37) - 1;
+	shake128_state_t st;
+	uint8_t idx[2] = { i, j }, buf[5 * 64];
+	int n = 0;
+
+	shake128_init(st);
+	shake128_absorb(st, label, sizeof(label) - 1);
+	shake128_absorb(st, seed, 32);
+	shake128_absorb(st, idx, 2);
+	while (n < D) {
+		shake128_squeeze(st, buf, sizeof(buf));
+		for (size_t b = 0; b + 5 <= sizeof(buf) && n < D; b += 5) {
+			uint64_t x = (uint64_t) buf[b] | (uint64_t) buf[b + 1] << 8
+					| (uint64_t) buf[b + 2] << 16 | (uint64_t) buf[b + 3] << 24
+					| (uint64_t) buf[b + 4] << 32;
+			x &= mask;
+			if (x < (uint64_t) IMP_Q) {
+				out[n++] = x;
+			}
+		}
+	}
+	shake128_clear(st);
+}
