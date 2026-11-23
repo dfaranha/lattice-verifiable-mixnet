@@ -8,6 +8,11 @@ proof of section 5 shares.
 **On the `single-prime` branch, read section 0 first**: `q` is prime there,
 and it says which of the gaps below that closes.
 
+**On the `flooding` branch, read section 14 first**: the trustees' 2^40
+drowning is replaced by Gaussian flooding analysed with adaptive Hint-MLWE,
+every BGV secret is a discrete Gaussian, and `q` falls from 88 to 61 bits. It
+says which of the numbers below that moves, and what is new.
+
 ## Status of this document
 
 This is a **draft argument, not a reviewed result.** It records what the
@@ -1600,7 +1605,9 @@ row 2    P_i.c2[1] = sum_j A2[1][j] r_j + b rho_i + p e2_i
 
 with the commitment randomness `r` and `rho_i, e1_i, e2_i` all ternary: `R = 3`
 rows and `V = WIDTH + 3 = 7` components, the instance the standalone `pismall`
-binary was always built for. It is amortized over the `MSGS` relations, padded
+binary was always built for. (On the `flooding` branch `rho_i, e1_i, e2_i` are
+Gaussian, and each enters as five balanced-ternary digits: `V = WIDTH + 15`;
+see section 14.) It is amortized over the `MSGS` relations, padded
 to the power of two `TAU` like the membership proof, and its soundness is that
 proof's, `2^-133` (section 5.5): the same `ETA` and challenge extension, and the
 coefficient set `{-1, 0, 1}` is exact over the prime `q`.
@@ -1638,7 +1645,8 @@ Two things in it are this implementation's:
 At key generation each trustee's share `s_j` is committed to and published as
 `S_j = [[s_j]]`. For the `i`-th ciphertext `(u_i, v_i)` of the last list,
 trustee `j` publishes its partial decryption `t_ij = s_j u_i + p E_ij`, with
-`E_ij` drawn from `[0, BOUND_D)`, a commitment `Y_ij = [[E_ij]]`, and:
+`E_ij` drawn from `[0, BOUND_D)` (on the `flooding` branch from `D_{sigma_f}`,
+section 14), a commitment `Y_ij = [[E_ij]]`, and:
 
 - a **linear proof** that the openings of `S_j` and `Y_ij` satisfy
   `u_i s + p E = t_ij` (`dlin_prove` in `src/voting.cpp`). It is the linear
@@ -1653,7 +1661,8 @@ trustee `j` publishes its partial decryption `t_ij = s_j u_i + p E_ij`, with
   `E_ij` as the last witness row and `BOUND_D` as that row's infinity norm.
   It is the relaxed proof, so what it gives is the slack bound of section 8,
   `sqrt(2N) sigma-hat`, about `2^79.7` at `MSGS = 1000`, and it is against that
-  slack and not against `BOUND_D` that `q` is sized there.
+  slack and not against `BOUND_D` that `q` is sized there. (`2^55.3` on the
+  `flooding` branch, whose `sigma-hat` is sized for Gaussian noise.)
 
 `pibnd.cpp`'s instance for the decryption noise had never been run: its
 standalone test puts a ternary row where the noise goes. With `||E||_inf` at
@@ -1674,8 +1683,8 @@ way; it is left as the repository had it.
 
 The test "a trustee whose partial decryption is wrong is rejected" makes a
 linear proof for `t_ij + 1` from the true witness; "a trustee whose noise is
-out of bounds is rejected" gives one `E_ij` a coefficient of `2^84`, far past
-the slack, with a share consistent with it, so that the linear proof holds and
+out of bounds is rejected" gives one `E_ij` a coefficient of `2^84` (`2^58`
+on the `flooding` branch, two bits past its slack), far past the slack, with a share consistent with it, so that the linear proof holds and
 only `Pi_BND` can fail. Its honest prover then cannot pass rejection sampling
 and gives up after `PIBND_TRIES` attempts, which is what the test observes;
 the verifier's norm test, which a cheating prover could not avoid by setting
@@ -1697,3 +1706,175 @@ the completion flag, is not exercised separately.
   statement only. None of the hashes takes an election identifier.
 - **Not run at the paper's size here**, for the reason section 12 gives; the
   election has been run at `MSGS = 8`, every check passing.
+
+## 14. The `flooding` branch: Gaussian secrets, flooding noise, a 61-bit `q`
+
+Sections 8 and 13.2 size `q` for the trustees' noise drowning: each partial
+decryption adds `E_ij` uniform below `BOUND_D`, `2^40` times the decryption
+noise, so that `t_ij` is statistically independent of `s_j`, and `Pi_BND`'s
+slack on that noise is what made `q` 88 bits. This branch replaces drowning by
+**flooding analysed with adaptive Hint-MLWE** [HKMNS26], as the SoK's
+improvement of ABGS23 does: the noise only has to make each partial decryption
+a noisy linear hint on secrets that stay MLWE-hard after all the hints a
+trustee gives. Everything here is sized by `scripts/flooding_params.py`, which
+caches its estimator runs in `scripts/flooding_cache.json`, for
+`V_max = 200,000` ballots, 4 trustees with dealer shares and 4 mix servers.
+
+### 14.1 What the hints are, and how many
+
+With every trustee but one corrupt, the honest share gives, after removing the
+message and dividing by `p`,
+
+```
+(v - sum_j t_j - m) / p = <(e, -s), (r, e1)> + e2 - sum_j E_j,
+```
+
+a noisy linear hint on the key `(s, e)` with coefficient `(r, -e1)`, and also
+one on the ciphertext's randomness `(r, e1)` with coefficient `(e, -s)`. The
+shares come from a dealer and are uniform, so the honest share is `s` minus
+known values, and only conditions (2), on the key, and (3), on the randomness
+of each ciphertext, of [HKMNS26, App. C] arise; (4), the virtual share, is for
+short shares. Both need the secrets to be discrete Gaussians above the
+smoothing parameter, which is what changes the encryption scheme:
+
+| secret | before | now |
+| --- | --- | --- |
+| key `(s, e)` | ternary | `D_{sigma_s}`, `sigma_s = 54.07`, rejected past `||(s, e)||^2 > 26808577` |
+| randomness `(r, e1, e2)` of an encryption or re-encryption | ternary | `D_{sigma_r}`, `sigma_r = 4.779`, rejected past `||.||^2 > 462672` or a coefficient past 121 |
+| trustee noise `E_ij` | uniform in `[0, 2^53.3)` | `D_{sigma_f}`, `sigma_f = 2^34.30`, rejected past a coefficient of `B_E = 2^38.20` |
+
+`Q = 4 V_max` hints are budgeted: one per trustee and ballot. That count only
+holds if a trustee cannot be made to decrypt the same ciphertext twice with
+fresh noise, which would give a second hint on the same randomness with an
+independent error. So **`E_ij` is a PRF of the ciphertext under the share**:
+`bgv_distdec_noise` keys the sampler's AES stream with BLAKE3 of a label,
+`s_j`, `u` and `v` (`fastrandombytes_seed_secret`), and a ciphertext decrypted
+twice gives the same share, which the BGV test checks. BLAKE3 is modelled as a
+random oracle here; the PRF key is the share itself, as deterministic nonces
+derive theirs from a signing key.
+
+The estimator, on the instances the hints leave (core-SVP, `usvp` the best
+attack on each):
+
+| instance | bits |
+| --- | --- |
+| (2) the key after `Q` hints | 227.5 |
+| (3) a ciphertext's randomness after its hints | 227.2 |
+| the public key | 275.1 |
+| a fresh ciphertext | 232.4 |
+| BDLOP hiding (ternary, rank 1) | 204.4 |
+
+### 14.2 `Pi_BND` on Gaussian noise, and `q`
+
+`q` answers to the slack of the trustees' `Pi_BND` (section 8), not to `B_E`.
+The challenges are bits, so each of the `NTI` columns of `S'C'` on the noise
+row sums at most `TAU` of the `E_ij` with no ring multiplication, a Gaussian of
+width at most `sigma_f sqrt(TAU)` in each of `N NTI` coefficients:
+
+```
+||S'C'|| <= sigma_f sqrt(TAU) sqrt(N NTI) t,   t = 1.0129 (chi-square tail, 2^-128),
+```
+
+`sqrt(N)` where a row known only by its infinity norm costs `N`.
+`sigma-hat` is that bound, `2^48.81` at `MSGS = 1000` against `2^73.25` for
+drowning; the extracted noise is at most `2 sqrt(2N) sigma-hat = 2^56.31`, and
+decryption is correct for any accepted transcript when
+
+```
+p (K R + R + 4 * 2^56.31) + p / 2 = 2^59.31 < q / 2,
+```
+
+with `R` the bound on the accumulated randomness after four re-encryptions and
+`K` that on the key. `q = 1428664771320348673 = 2^60.31` is the next prime
+that is `1 mod 2^15` with 5 a non-residue; it is in fact `1 mod 2^17` and
+`1 mod 3`.
+
+**The noise row is tested against the halfspace.** Section 8 explains why
+`pibnd` dropped the halfspace test: with `sigma` 86 times `||S'C'||` the
+two-sided variant accepts more often. On the noise row `sigma-hat` is now
+`||S'C'||` itself, where the two-sided `M` is `exp(12.5)`, so that row runs
+the halfspace test of [LNS21]: reject on `<z, sc> < 0`, else accept with
+probability `exp(-<z, sc> / sigma-hat^2)`, exact on the halfspace for
+`M = exp(||sc||^2 / 2 sigma-hat^2)`. The other rows keep the two-sided test. Two
+consequences:
+
+- **The transcript says which halfspace the noise row fell in**, one bit about
+  that trustee's `E_ij` per proof (section 4.2 lists the same bit for
+  `Pi_LIN`). Each trustee publishes one `Pi_BND` an election, so the hints of
+  14.1 come with at most `PARTIES` such bits; a reduction that guesses them
+  loses a factor of 2 each. This is not part of [HKMNS26]'s analysis.
+- **Completeness.** An honest prover passes both checks with probability
+  about `0.76 * 0.30`, so it gives up after `PIBND_TRIES = 64` attempts with
+  probability about `2^-24`; it then publishes a proof that fails, and the
+  trustee has to rerun it, which gives no new hint since the noise is the
+  PRF's. These are estimates, not measurements.
+- At `MSGS = 2` the trustee's prover is about three times slower than with
+  drowning, from the retries, and its proof 16% smaller.
+
+### 14.3 What a 61-bit `q` changes, section by section
+
+| section | at the 88-bit `q` | at the 61-bit `q` |
+| --- | --- | --- |
+| 4.2, a singular `b_i` | `2^-66` a pass | `N MSGS / q = 2^-38.3` a pass, a restart and so a timing side channel only |
+| 5.5, the AEx challenge | `GR(q,2)`, `18 TAU / q^2 = 2^-160` | `GR(q,2)` would give `2^-106.5`, so `AEX_DEG = 4`: `2^-227` |
+| 6, a pass of the product argument | `2^-77`, `SHUFFLE_REPS = 2` | `MSGS / q = 2^-50` at `MSGS = 1000`, `SHUFFLE_REPS = 3` |
+| 7, `Pi_LIN` | about `2^-87` an instance, `LIN_REPS = 2` | about `2^-60` an instance, `LIN_REPS = 3`, `2^-181` |
+| 8, BDLOP binding | statistical: `lambda_1 = 2^27` against openings `2^21.5` | computational, see below |
+| 9, `rho` | `2^-174` over two passes | `2^-181` over three |
+
+`SHUFFLE_REPS` and `LIN_REPS` follow `zq::Q_LOG2` in `src/shuffle.cpp`, and the
+passes and repetitions are bound under Fiat-Shamir as sections 6.1 and 7.1
+describe; nothing about that changes.
+
+**Binding is no longer statistical.** Section 8 found the commitment
+statistically binding because no two openings the verifier accepts can differ
+by a vector short enough to lie in the lattice. With `q` at `2^60.31` the
+Gaussian heuristic puts `lambda_1` at `2^20.0`, below the `2^22.5` two
+accepted openings can differ by, so binding now rests on MSIS modulo `q`: rank
+`HEIGHT = 1`, `m = N WIDTH = 16384`, bound `2^22.5`. The estimator
+(`SIS.lattice`, `RC.ADPS16`) needs block size 10177 for it, about `2^2972`;
+the assumption is added, not strained.
+
+**The zero divisors of section 7 are cheaper to find.** Section 0 recorded that
+a challenge difference vanishing in a slot exists but cost about `2^44` to find
+by meet-in-the-middle at 88 bits, `sqrt(q)`. At 61 bits that is about `2^30`.
+`Pi_LIN`'s `1 / q` an instance is the heuristic that a *random* challenge does
+not vanish where the residual does not, which knowing a zero divisor does not
+change, but the cost of looking for one no longer makes it more plausible.
+
+**What did not change.** Section 5's membership proof, section 9's argument
+and the zero-knowledge arguments of section 4 do not depend on the size of `q`
+beyond the figures above. A coefficient is a `uint64_t`; the hashes absorb
+`POLY_BYTES` of an element, which a `static_assert` ties to the element's size,
+so section 0's concern about absorbing all of it stands as checked.
+
+### 14.4 The proofs around the new secrets
+
+**The ballot proof** shows `||(r, e1, e2)||^2 <= 462672` (`680.2`, where
+ternary randomness needed `94.1`) with LaZer, regenerated for the new `q`: a
+93-bit proof modulus, MLWE 136.4 and MSIS 137.2 bits (`LWE.estimate.rough`,
+`SIS.lattice` with `RC.ADPS16`), knowledge error `2^-127`. It does not show the
+l_inf bound of 121: `lazer/ballot.py` passes it as `wlinf`, which
+`lin-codegen.sage` uses only to size the proof modulus against wrap-around.
+Nothing downstream needs it of a fresh ballot, whose contribution to `R` is
+through its l2 norm.
+
+**The proof of re-encryption** (13.1) is `Pi_SMALL`, whose coefficient sets are
+exact, and the randomness is Gaussian, so each of `rho_i, e1_i, e2_i` enters as
+five balanced-ternary digits, `x = sum_k 3^k x_k`, every digit in `{-1, 0, 1}`:
+`V = WIDTH + 15` components, and the digits bound each coefficient by
+`(3^5 - 1) / 2 = 121` exactly. That is all the proof gives: the sampler rejects
+past an l2 norm too, but the bound `R` of 14.2 uses only the proven l_inf,
+`R = R1 + 4 * 121 sqrt(3N)`.
+
+### 14.5 What is not covered
+
+- The bit of 14.2 is argued by guessing, not inside the hint analysis.
+- The tail bound on `||S'C'||` is argued for the honest prover's Gaussian
+  noise; the PRF only makes that noise pseudorandom, so the bound holds
+  computationally.
+- The noise is rejected past `B_E` and the randomness past its norms; the
+  hint analysis is for the untruncated distributions, at a statistical distance
+  of `2^-128` a sample.
+- Not run at the paper's size: the election passes at `MSGS = 2`, and the
+  `MSGS = 1000` benchmark on the AVX2-only machine is still to be done.
