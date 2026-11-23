@@ -403,10 +403,11 @@ static fmpz_t (*prover_r)[3][ETA];
  * of this order; the message is 2N + ETA elements, so it must exceed that. */
 #define AEX_COLS    ((size_t) 16384)
 
-/* One codeword: AEX_COLS elements of Z_q packed as two 64-bit limbs each, the
- * second 0 since q went below 2^64; the layout is the one 88-bit q needed. */
+/* One codeword: AEX_COLS elements of Z_q, one 64-bit word each, which is
+ * AEX_SYM bytes a symbol wherever a column is gathered, hashed or opened. */
+#define AEX_SYM     sizeof(uint64_t)
 typedef struct {
-	uint64_t w[2 * AEX_COLS];
+	uint64_t w[AEX_COLS];
 } aex_code_t;
 
 static aex_code_t H0[V], _H[V];
@@ -422,8 +423,9 @@ static void pismall_free(void) {
 	delete[]t;
 }
 
-/* The prover's working space, v most of it (1.3 GiB at TAU = 1024 for the
- * mix-net's relation). This file is linked up to three times, so
+/* The prover's working space, v most of it (1.8 GiB at TAU = 1024 for the
+ * mix-net's relation, whose V is WIDTH + 15 with the digits of the
+ * re-encryption randomness). This file is linked up to three times, so
  * pismall_prover holds it only while it makes a proof, unless its caller
  * allocated it first and keeps it. The rows H_{i,j} are made a block at a time
  * (see aex_stream_commit) unless rows is set, which keeps them all in H for
@@ -613,7 +615,7 @@ static aex_w *aex_buf;
 static aex_tw_t aex_tw;
 
 static inline void aex_unpack(fmpz_t x, const aex_code_t * c, size_t i) {
-	fmpz_set_ui_array(x, c->w + 2 * i, 2);
+	fmpz_set_ui(x, c->w[i]);
 }
 
 
@@ -654,8 +656,7 @@ static void aex_finish(aex_code_t & out) {
 			"the message fits the code");
 	aex_ntt_dif(aex_buf, aex_tw, len);
 	for (size_t i = 0; i < AEX_COLS; i++) {
-		out.w[2 * i] = (uint64_t) aex_buf[i];
-		out.w[2 * i + 1] = 0;
+		out.w[i] = aex_buf[i];
 	}
 }
 
@@ -807,16 +808,14 @@ static aex_code_t & aex_row(size_t r) {
 /* Serialise column c of E: entry (r, c) is the c-th codeword symbol of row r. */
 static void aex_column(uint8_t * out, size_t c) {
 	for (size_t r = 0; r < AEX_ROWS; r++) {
-		const uint64_t *d = aex_row(r).w + 2 * c;
-		for (size_t m = 0; m < 2; m++) {
-			for (size_t b = 0; b < 8; b++) {
-				out[(r * 2 + m) * 8 + b] = (uint8_t) (d[m] >> (8 * b));
-			}
+		const uint64_t d = aex_row(r).w[c];
+		for (size_t b = 0; b < AEX_SYM; b++) {
+			out[r * AEX_SYM + b] = (uint8_t) (d >> (8 * b));
 		}
 	}
 }
 
-#define AEX_COLBYTES    (AEX_ROWS * 2 * 8)
+#define AEX_COLBYTES    (AEX_ROWS * AEX_SYM)
 
 /* Merkle tree over the AEX_COLS column hashes, levels concatenated from the
  * leaves up; the last node is the root. */
@@ -855,14 +854,14 @@ static void aex_node(uint8_t out[BLAKE3_OUT_LEN], const uint8_t *l,
 
 /* Columns are gathered AEX_TREE_BLOCK at a time: each row's symbols for the
  * block are contiguous in its codeword, so a block costs one sequential read
- * a row, where gathering column by column read 16 bytes from each of
- * AEX_ROWS codewords 256 KiB apart, a cache and TLB miss apiece. The bytes
- * are aex_column's: a symbol's two limbs, low first, each little-endian,
- * which on a little-endian machine is the limbs' memory as it stands. */
+ * a row, where gathering column by column read a symbol from each of
+ * AEX_ROWS codewords 128 KiB apart, a cache and TLB miss apiece. The bytes
+ * are aex_column's: a symbol's word, little-endian, which on a little-endian
+ * machine is the word's memory as it stands. */
 #define AEX_TREE_BLOCK 32
 static_assert(AEX_COLS % AEX_TREE_BLOCK == 0, "columns come in whole blocks");
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
-		"the block gather copies limbs in memory order");
+		"the block gather copies words in memory order");
 
 static void aex_tree_up(aex_tree_t & t);
 
@@ -871,9 +870,9 @@ static void aex_tree_build(aex_tree_t & t) {
 	t.node = new uint8_t[aex_tree_nodes() * BLAKE3_OUT_LEN];
 	for (size_t c0 = 0; c0 < AEX_COLS; c0 += AEX_TREE_BLOCK) {
 		for (size_t r = 0; r < AEX_ROWS; r++) {
-			const uint64_t *d = aex_row(r).w + 2 * c0;
+			const uint64_t *d = aex_row(r).w + c0;
 			for (size_t b = 0; b < AEX_TREE_BLOCK; b++) {
-				memcpy(blk + b * AEX_COLBYTES + r * 16, d + 2 * b, 16);
+				memcpy(blk + b * AEX_COLBYTES + r * AEX_SYM, d + b, AEX_SYM);
 			}
 		}
 		for (size_t b = 0; b < AEX_TREE_BLOCK; b++) {
@@ -1027,7 +1026,7 @@ static void aex_sample_I(size_t I[ETA], const uint8_t root[BLAKE3_OUT_LEN],
 	delete[]out;
 }
 
-/* The rows H_{i,j} are by far most of E: 3 V TAU codewords, 5.3 GiB at
+/* The rows H_{i,j} are by far most of E: 3 V TAU codewords, 7.1 GiB at
  * TAU = 1024 for the mix-net's relation. They are only read to hash E's
  * columns and to open ETA of them, so the prover makes them AEX_BLOCK values
  * of i at a time, feeds each column's hash that block's symbols, and drops
@@ -1061,13 +1060,13 @@ static void aex_absorb_rows(blake3_hasher *hs, const aex_code_t * const *rows,
 		size_t n, uint8_t *g) {
 	for (size_t c0 = 0; c0 < AEX_COLS; c0 += AEX_TREE_BLOCK) {
 		for (size_t r = 0; r < n; r++) {
-			const uint64_t *d = rows[r]->w + 2 * c0;
+			const uint64_t *d = rows[r]->w + c0;
 			for (size_t b = 0; b < AEX_TREE_BLOCK; b++) {
-				memcpy(g + (b * n + r) * 16, d + 2 * b, 16);
+				memcpy(g + (b * n + r) * AEX_SYM, d + b, AEX_SYM);
 			}
 		}
 		for (size_t b = 0; b < AEX_TREE_BLOCK; b++) {
-			blake3_hasher_update(&hs[c0 + b], g + b * n * 16, n * 16);
+			blake3_hasher_update(&hs[c0 + b], g + b * n * AEX_SYM, n * AEX_SYM);
 		}
 	}
 }
@@ -1075,7 +1074,7 @@ static void aex_absorb_rows(blake3_hasher *hs, const aex_code_t * const *rows,
 /* Steps 5 and 6: the Merkle tree over E's columns, _H and H_0 being made. */
 static void aex_stream_commit(aex_tree_t & t) {
 	blake3_hasher *hs = new blake3_hasher[AEX_COLS];
-	uint8_t *g = new uint8_t[AEX_TREE_BLOCK * AEX_BROWS * 16];
+	uint8_t *g = new uint8_t[AEX_TREE_BLOCK * AEX_BROWS * AEX_SYM];
 	aex_code_t (*blk)[3][V] = H ? NULL : new aex_code_t[AEX_BLOCK][3][V];
 	const aex_code_t *rows[AEX_BROWS];
 
@@ -1117,8 +1116,8 @@ static void aex_open(aex_open_t & o) {
 	memcpy(o.root, aex_tree_root(aex_tree), BLAKE3_OUT_LEN);
 	for (size_t i = 0; i < ETA; i++) {
 		for (size_t r = 0; r < 2 * V; r++) {
-			memcpy(o.col + i * AEX_COLBYTES + r * 16,
-					aex_row(r).w + 2 * o.I[i], 16);
+			memcpy(o.col + i * AEX_COLBYTES + r * AEX_SYM,
+					aex_row(r).w + o.I[i], AEX_SYM);
 		}
 		aex_path(o.path + i * (o.levels - 1) * BLAKE3_OUT_LEN, aex_tree, o.I[i]);
 	}
@@ -1127,11 +1126,11 @@ static void aex_open(aex_open_t & o) {
 		aex_code_t (*e)[3][V] = H ? H + i0 : aex_encode_rows(i0, n, blk);
 
 		for (size_t i = 0; i < ETA; i++) {
-			uint8_t *col = o.col + i * AEX_COLBYTES + AEX_ROW_HIJ(i0, 0, 0) * 16;
+			uint8_t *col = o.col + i * AEX_COLBYTES + AEX_ROW_HIJ(i0, 0, 0) * AEX_SYM;
 
 			for (size_t r = 0; r < 3 * V * n; r++) {
-				memcpy(col + r * 16,
-						e[r / (3 * V)][(r / V) % 3][r % V].w + 2 * o.I[i], 16);
+				memcpy(col + r * AEX_SYM,
+						e[r / (3 * V)][(r / V) % 3][r % V].w + o.I[i], AEX_SYM);
 			}
 		}
 	}
@@ -1245,14 +1244,14 @@ static int aex_lagrange(gr_t * lev, const gr_t & x, const fmpz_mod_ctx_t ctx) {
  */
 /* Symbol r of an opened column, and symbol i of a codeword. */
 static inline aex_w aex_col_sym(const uint8_t *col, size_t r) {
-	uint64_t w[2];
+	uint64_t w;
 
-	memcpy(w, col + r * 16, 16);
-	return w[0];
+	memcpy(&w, col + r * AEX_SYM, AEX_SYM);
+	return w;
 }
 
 static inline aex_w aex_code_sym(const aex_code_t *c, size_t i) {
-	return c->w[2 * i];
+	return c->w[i];
 }
 
 static inline aex_w rs_mul(const aex_rscalar & s, aex_w y) {
@@ -2501,7 +2500,7 @@ static size_t pismall_lib_bytes(const pismall_proof_t * pi) {
 /* The proof as published bytes, per pass: com (c1 and its R rows) and its
  * opening rd (ternary, 2 bits a coefficient); f and h, N uniform coefficients
  * each; rf and rh; the Merkle root; the ETA opened columns, each symbol at the
- * 61 bits of q rather than the 16 bytes it is held in; their paths. The column
+ * 61 bits of q rather than the 8 bytes it is held in; their paths. The column
  * indices are not sent: the verifier draws them from the transcript
  * (aex_sample_I), as it did to check the ones it was given, and the depth of
  * the tree is fixed by AEX_COLS. */
@@ -2634,15 +2633,12 @@ static pismall_proof_t *pismall_lib_read(serial::bits & b) {
 		ps.o.path = new uint8_t[ETA * (ps.o.levels - 1) * BLAKE3_OUT_LEN];
 		for (size_t n = 0; n < ETA; n++) {
 			for (size_t r = 0; r < AEX_ROWS; r++) {
-				zq::u128 v = b.get128(Q_BITS);
-				uint64_t w[2];
-				if (v >= params::poly_q::get_modulus(0)) {
+				uint64_t w = b.get(Q_BITS);
+				if (w >= zq::Q) {
 					b.bad = true;
-					v = 0;
+					w = 0;
 				}
-				w[0] = (uint64_t) v;
-				w[1] = (uint64_t) (v >> 64);
-				memcpy(ps.o.col + n * AEX_COLBYTES + r * 16, w, 16);
+				memcpy(ps.o.col + n * AEX_COLBYTES + r * AEX_SYM, &w, AEX_SYM);
 			}
 		}
 		serial::get_bytes(b, ps.o.path, ETA * (ps.o.levels - 1) * BLAKE3_OUT_LEN);
