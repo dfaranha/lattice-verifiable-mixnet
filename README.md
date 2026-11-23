@@ -163,16 +163,22 @@ discrete Gaussian (`SIGMA_R` in `include/common.h`), so the proof shows
 
 A `params::poly_q` occupies 32 KiB, and the proofs are dimensioned by parameters in the thousands, so some of these binaries are very memory-hungry. The large matrices are allocated on the heap at start-up rather than placed on the stack or in static storage: they are far too big for a stack frame, and keeping them out of static storage means the binaries build with the default code model and that AddressSanitizer can bounds-check them.
 
-Peak resident memory, measured at the 88-bit q, whose ring elements were twice
-the size; not yet measured again. Every buffer here is linear in its size parameter, so these come from measuring small instances and extrapolating; the `pibnd` formula reproduces a measured `TAU = 32, NTI = 16` run to within 0.3%.
+Peak resident memory at the parameters currently in the sources (61-bit q, a
+ring element 32 KiB), measured on 2026-11-23 at small sizes and extrapolated:
+every buffer here is linear in its size parameter, and the `pibnd` formula
+reproduces the measured `TAU = 32` and `64`, `NTI = 16` runs to within 1%.
 
 | binary    | peak resident memory | grows by |
 | --------- | -------------------- | -------- |
-| `bdlop`   | ~10 MiB | fixed |
-| `bgv`     | ~7 MiB | fixed |
-| `shuffle` | ~13.8 GiB at `MSGS = 1000` | 13.9 MiB per message, measured at 8, 16, 32 and 64 and linear to within 1%; mostly the `LIN_REPS` responses of each linear proof |
-| `pismall` | ~10 GiB at `TAU = 1024` | ~10 MiB per relation, mostly the `H[TAU][3][V]` codewords and the `v_{i,j}` coefficient arrays |
-| `pibnd`   | ~700 MiB at `TAU = 1000`, `NTI = 130` | 64 KiB x (2 TAU V + 2 V NTI + R NTI), dominated by the witness and statement matrices; it was 8.5 GiB before the challenge matrix was streamed a row at a time, and the row itself is now NTI bytes rather than NTI ring elements |
+| `bdlop`   | ~12 MiB | fixed |
+| `bgv`     | ~12 MiB | fixed |
+| `shuffle` | ~2.7 GiB at `MSGS = 1000` | ~2.7 MiB per message, measured at 8, 16 and 32 (81, 111 and 154 MiB) |
+| `pismall` | ~3.7 GiB at `TAU = 1024` | ~3.6 MiB per relation, measured at 16 and 32 (149 and 207 MiB); the tests keep every `H[TAU][3][V]` codeword, which the prover alone makes a block at a time |
+| `pibnd`   | ~300 MiB at `TAU = 1000`, `NTI = 130` | 32 KiB x (2 TAU V + 2 V NTI + R NTI) above about 6 MiB, dominated by the witness and statement matrices; it was 8.5 GiB before the challenge matrix was streamed a row at a time, and the row itself is now NTI bytes rather than NTI ring elements |
+
+At the 88-bit q, with 64 KiB elements and two coefficients' worth of each
+codeword symbol, the same table read ~13.8 GiB for `shuffle` (measured before
+its buffers were trimmed), ~10 GiB for `pismall` and ~700 MiB for `pibnd`.
 
 The shuffle grew by about 40% in memory and 90% in prover time when the proof
 of shuffle was fixed: the linear proof relates three commitments instead of two,
