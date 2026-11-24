@@ -76,6 +76,9 @@ static void set_statement(polymat_t A, polyvec_t t, const int64_t *a,
 	}
 }
 
+/* How many proofs the prover makes before giving up (see imp_prove). */
+#define IMP_PROVE_TRIES 32
+
 int imp_prove(enum imp_rel rel, uint8_t *proof, size_t *len, const int64_t *a,
 		const int64_t *tt, const int64_t *w, const uint8_t *ctx, size_t ctxlen) {
 	struct rel_info r = info(rel);
@@ -92,17 +95,29 @@ int imp_prove(enum imp_rel rel, uint8_t *proof, size_t *len, const int64_t *a,
 	set_statement(A, t, a, tt, r.rows, r.cols);
 	polyvec_set_coeffvec_i64(W, w);
 
-	*len = imp_proof_len(rel);
-	lin_prover_init(P, r.ppseed, r.params);
-	lin_prover_set_statement(P, A, t);
-	lin_prover_set_witness(P, W);
-	lin_prover_prove_ctx(P, proof, len, NULL, ctx, ctxlen);
-	lin_prover_clear(P);
+	/* LaZer's proofs are complete only with probability 1 - 2^-4 (the
+	 * codegen's "correctness error" line): an honest prover sometimes
+	 * outputs a proof that does not verify, which lin_prover_prove_ctx does
+	 * not report (5 of 80 decryption batches in a stress test, and one of a
+	 * 1000-vote election's 64). So the prover checks its own proof and draws
+	 * fresh coins until it verifies, as the protocol's aborts would; the
+	 * check is the public verifier's, so this is ordinary rejection.
+	 * IMP_PROVE_TRIES failures in a row happen with probability 2^-128. */
+	int ok = 0;
+	for (int k = 0; k < IMP_PROVE_TRIES && !ok; k++) {
+		*len = imp_proof_len(rel);
+		lin_prover_init(P, r.ppseed, r.params);
+		lin_prover_set_statement(P, A, t);
+		lin_prover_set_witness(P, W);
+		lin_prover_prove_ctx(P, proof, len, NULL, ctx, ctxlen);
+		lin_prover_clear(P);
+		ok = imp_verify(rel, proof, *len, a, tt, ctx, ctxlen);
+	}
 
 	polymat_free(A);
 	polyvec_free(t);
 	polyvec_free(W);
-	return 1;
+	return ok;
 }
 
 int imp_verify(enum imp_rel rel, const uint8_t *proof, size_t len,

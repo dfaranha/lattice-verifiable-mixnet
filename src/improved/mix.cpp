@@ -673,7 +673,7 @@ bool mix_prove(std::vector < uint8_t > &proof, const params_t & pp,
 		batch_pub_make(bp, G, H, a.data(), nreal, C[b].data(), C[b + 1].data());
 		hash_batch(hb, H0, b, nreal, C[b].data(), C[b + 1].data());
 		if (!imp_mix_prove(buf.data(), &len, w.data(), mu[b].data(), mu[b + 1].data(),
-				Pf.data(), s2seed[b].data(), &bp.st, hb)) {
+				Pf.data(), s2seed[b].data(), &bp.st, hb, check)) {
 			return false;
 		}
 		/* the proof's tA1 is the one hashed into the challenges */

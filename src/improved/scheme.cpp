@@ -143,10 +143,10 @@ bool key_prove(std::vector < uint8_t > &proof, const params_t & pp,
 	memcpy(&w[0], &sh.s[0][0], sizeof(sh.s));
 	memcpy(&w[(size_t) K * N], &sh.e[0][0], sizeof(sh.e));
 	proof.resize(imp_proof_len(IMP_KEY));
-	imp_prove(IMP_KEY, proof.data(), &len, A.data(), t.data(), w.data(), ctx,
+	int ok = imp_prove(IMP_KEY, proof.data(), &len, A.data(), t.data(), w.data(), ctx,
 			ctxlen);
-	proof.resize(len);
-	return true;
+	proof.resize(ok ? len : 0);
+	return ok == 1;
 }
 
 bool key_verify(const std::vector < uint8_t > &proof, const params_t & pp,
@@ -310,10 +310,10 @@ bool ballot_prove(std::vector < uint8_t > &proof, const params_t & pp,
 		w[(size_t) COL_M2 * N + (N - ncand + j) % N] = 1;
 	}
 	proof.resize(imp_proof_len(IMP_BALLOT));
-	imp_prove(IMP_BALLOT, proof.data(), &len, A.data(), t.data(), w.data(),
+	int ok = imp_prove(IMP_BALLOT, proof.data(), &len, A.data(), t.data(), w.data(),
 			ctx, ctxlen);
-	proof.resize(len);
-	return true;
+	proof.resize(ok ? len : 0);
+	return ok == 1;
 }
 
 bool ballot_verify(const std::vector < uint8_t > &proof, const params_t & pp,
@@ -459,10 +459,10 @@ bool dec_prove(std::vector < uint8_t > &proof, const params_t & pp,
 		memcpy(&w[(size_t) (2 * K + i) * N], E[i], N * sizeof(int64_t));
 	}
 	proof.resize(imp_proof_len(IMP_DEC));
-	imp_prove(IMP_DEC, proof.data(), &len, A.data(), t.data(), w.data(), ctx,
+	int ok = imp_prove(IMP_DEC, proof.data(), &len, A.data(), t.data(), w.data(), ctx,
 			sizeof(ctx));
-	proof.resize(len);
-	return true;
+	proof.resize(ok ? len : 0);
+	return ok == 1;
 }
 
 bool dec_verify(const std::vector < uint8_t > &proof, const params_t & pp,

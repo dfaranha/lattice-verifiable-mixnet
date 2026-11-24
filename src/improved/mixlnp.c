@@ -475,6 +475,10 @@ static int dec_rest(batch_t *b, const uint8_t *in, size_t *used) {
 /* Prove and verify                                                           */
 /*----------------------------------------------------------------------------*/
 
+/* Proofs the mixer makes before giving up: 2^-3 per failure, so 43 in a
+ * row happen with probability below 2^-128. */
+#define IMP_MIX_PROVE_TRIES 43
+
 int imp_mix_commit(uint8_t *ta1, const int64_t *w, const int64_t *mu_prev,
 		const int64_t *mu_next, const uint8_t s2seed[32]) {
 	batch_t b;
@@ -493,7 +497,8 @@ int imp_mix_commit(uint8_t *ta1, const int64_t *w, const int64_t *mu_prev,
 
 int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,
 		const int64_t *mu_prev, const int64_t *mu_next, const int64_t *P,
-		const uint8_t s2seed[32], const imp_mix_stmt *in, const uint8_t hash[32]) {
+		const uint8_t s2seed[32], const imp_mix_stmt *in, const uint8_t hash[32],
+		int check) {
 	batch_t b;
 	stmt_t st;
 	uint8_t h[32], seed[32];
@@ -507,18 +512,29 @@ int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,
 	abdlop_commit(b.tA1, b.tA2, b.tB, b.s1, b.m, b.s2, A1, A2prime, Bprime,
 			TBOX);
 	stmt_build(&st, in);
-	memcpy(h, hash, 32);
-	abdlop_hashcomm(h, b.tA1, b.tB, TBOX);
-	bytes_urandom(seed, sizeof(seed));
-	lnp_tbox_prove(h, b.tB, b.h, b.c, b.z1, b.z21, b.hint, b.z3, b.z4, b.s1,
-			b.m, b.s2, b.tA2, A1, A2prime, Bprime, st.R2, st.r1, NEQ, NULL, NULL,
-			NULL, 0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL, NULL, seed,
-			P_);
-	n1 = enc_ta1(proof, b.tA1);
-	*len = n1 + enc_rest(proof + n1, &b);
+	/* As in lnp.c's imp_prove: LaZer's toolbox proof is complete only with
+	 * probability 1 - 2^-3 (the codegen's "correctness error" line), and
+	 * lnp_tbox_prove does not report a proof that fails. The prover checks
+	 * its own with the public verifier and draws a fresh masking seed until
+	 * it verifies; the commitments (tA1, published before the challenges,
+	 * and tB) stay as they are. */
+	int ok = 0;
+	for (int k = 0; k < IMP_MIX_PROVE_TRIES && !ok; k++) {
+		memcpy(h, hash, 32);
+		abdlop_hashcomm(h, b.tA1, b.tB, TBOX);
+		bytes_urandom(seed, sizeof(seed));
+		lnp_tbox_prove(h, b.tB, b.h, b.c, b.z1, b.z21, b.hint, b.z3, b.z4, b.s1,
+				b.m, b.s2, b.tA2, A1, A2prime, Bprime, st.R2, st.r1, NEQ, NULL, NULL,
+				NULL, 0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL, NULL, seed,
+				P_);
+		n1 = enc_ta1(proof, b.tA1);
+		*len = n1 + enc_rest(proof + n1, &b);
+		ok = *len <= imp_mix_proof_max()
+				&& (!check || imp_mix_verify(proof, *len, in, hash));
+	}
 	stmt_clear(&st);
 	batch_free(&b);
-	return *len <= imp_mix_proof_max();
+	return ok;
 }
 
 int imp_mix_verify(const uint8_t *proof, size_t len, const imp_mix_stmt *in,
