@@ -259,3 +259,14 @@ keeps its pre-committed tA1 and tB), and `key_prove`, `ballot_prove`, `dec_prove
 that gives up. The check is the verifier's, on the published proof, so this is the protocol's own
 abort-and-restart. After the fix: 80 of 80 batches in the stress test, 42 of 42 checks at MSGS = 40.
 Every proof now costs one verification more to make.
+
+**What fails.** With LaZer's diagnostics enabled (a copy built with its commented-out `XXX ...
+failed` prints restored) and AddressSanitizer, 30 decryption batches: no memory error; 7 honest
+proofs rejected, every one by "z3 norm bound check failed", the norm bound on the masked response
+of the exact-l2 sub-proof (its Johnson-Lindenstrauss projection), each followed by a proof that
+verifies. So the failures are LaZer's stated completeness error, about one in 16 for this statement
+(whose witness E' has norm about 2^31), and the retry is the right remedy. The other codebases'
+LaZer ballot proofs do not retry either and accepted every one of 1000 ballots: their witnesses are
+far shorter. One thing not explained: the `-O2` diagnostic build aborted once with "corrupted
+double-linked list" in `lin_prover_clear`, after 4 and 14 batches in two runs; neither
+AddressSanitizer (33 batches) nor the release build (80 + 80 batches) reproduces it.
