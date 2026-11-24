@@ -39,7 +39,7 @@ different scheme.*
 | 1 | Encryption, keys, ballots **(done, see below)** | MLWE arithmetic for N = 256 and this q; key generation without a dealer (commit to H(b_j), reveal b_j, LNP proof of b_j = A s_j + e_j with norm <= K/2); voter encryption with Gaussian randomness rejected at R1; the LaZer ballot proof (exact l2 on r, binary m), bound to (eid, voter, u, v) |
 | 2 | Decryption **(done, see below)** | E' from a PRF keyed per server, rejected at ||E'||_2 <= B_E; partial decryptions; LNP proofs in batches of 64 (share relation, its norm, the decryption equation, exact l2 on E'); combining and decoding |
 | 3 | Mixing **(done, see below)** | re-encryption with LNP exact-l2 bounds; the grand-product shuffle argument over Z_q (7 repetitions, ciphertexts compressed to scalars, running products); batches of 64 |
-| 4 | Tests and measurements | attack tests as in the other codebases; 64/256/1000 votes on alice |
+| 4 | Tests and measurements **(done 2026-11-24)** | 1000 votes on alice at `3649805`: 42 of 42 checks at 64, 256 and 1000 votes; 156.4 KiB (160.1 KB) a vote, 1 h 5 min, 2.47 GB; details in ~/projects/mixnets/BENCHMARKS.md, "2026-11-24: the SoK's improved scheme, implemented" |
 
 ## Stage 1: done (2026-11-23)
 
