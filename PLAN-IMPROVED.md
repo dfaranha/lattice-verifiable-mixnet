@@ -245,3 +245,17 @@ default the shared checkout). The trustees now decrypt L_4.
   16.65 KB per ballot per mixer; prove 7.5-10.3 s per batch, verify 5.0 s per batch; peak 1.84 GB.
 - Batch size: B = 32 would give 445.5 KiB per batch (13.9 KiB per ballot) but about twice the
   memory; B = 8 gives 135.2 KiB (16.9 KiB per ballot) at roughly a third of it.
+
+## Completeness: every prover checks its own proof (2026-11-24, `3649805`)
+
+LaZer's codegen headers say "statistically complete with correctness error >= 1 - 2^(-4)" (key,
+ballot, decryption) and "1 - 2^(-3)" (mixing): an honest prover sometimes outputs a proof that does
+not verify, and neither `lin_prover_prove_ctx` nor `lnp_tbox_prove` reports it. The first 1000-vote
+run on alice (`afec78d`, `logs-2026-11-24-improved/improved-1000.log`) failed on one of its 64
+decryption batch proofs, 31 of 32 checks up to there; a stress test of 80 full decryption batches
+had 5 failures (6%). `imp_prove` and `imp_mix_prove` now verify their proof with the public verifier
+and draw fresh coins until it verifies (32 and 43 tries: 2^-128 to fail them all; the mixing proof
+keeps its pre-committed tA1 and tB), and `key_prove`, `ballot_prove`, `dec_prove` report a prover
+that gives up. The check is the verifier's, on the published proof, so this is the protocol's own
+abort-and-restart. After the fix: 80 of 80 batches in the stress test, 42 of 42 checks at MSGS = 40.
+Every proof now costs one verification more to make.
