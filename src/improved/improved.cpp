@@ -1,8 +1,9 @@
 /**
  * @file
  *
- * The improved [ABGS23] scheme end to end, stages 1 and 2 (PLAN-IMPROVED.md),
- * with MSGS voters, PARTIES = 4 trustees and NCAND candidates:
+ * The improved [ABGS23] scheme end to end, stages 1 to 3 (PLAN-IMPROVED.md),
+ * with MSGS voters, MIXERS = 4 mix servers, PARTIES = 4 trustees and NCAND
+ * candidates:
  *
  *   1. Arithmetic: products in R_q through the CRT-NTT against the schoolbook
  *      reference and GMP.
@@ -12,13 +13,19 @@
  *   3. Casting: each voter encrypts a one-hot vote under b and proves the
  *      ballot with LNP, bound to the election and to the voter; the board
  *      reads every ballot from bytes and checks its proof.
- *   4. Threshold decryption: each trustee reads the ballots from the board,
- *      posts d_j = <u, s_j> + E'_j for each, with E'_j from its PRF, and an
- *      LNP proof per batch of DEC_BATCH; everybody reads the entries from
- *      bytes, verifies every proof, combines w = v - sum_j d_j, decodes and
- *      counts. Decryption with the whole key s = sum_j s_j is the test oracle.
+ *   4. Mixing: mixer t reads L_{t-1} from bytes (L_0 the accepted ballots),
+ *      re-encrypts every ciphertext, applies one permutation of the whole
+ *      list, posts L_t and its proof (batches of MIX_BATCH, linked by
+ *      commitments to the running product); everybody verifies them.
+ *   5. Threshold decryption: each trustee reads L_4, posts d_j = <u, s_j> +
+ *      E'_j for each ciphertext, with E'_j from its PRF, and an LNP proof per
+ *      batch of DEC_BATCH; everybody reads the entries from bytes, verifies
+ *      every proof, combines w = v - sum_j d_j, decodes and counts. Decryption
+ *      with the whole key s = sum_j s_j is the test oracle.
  *
- * Then the key proofs, the ballots and the decryption proofs are attacked.
+ * Then the key proofs, the ballots, the mixing proofs (changed outputs, a
+ * replaced ballot, a duplicated input, randomness past R1, [BLM25]'s swap of
+ * CRT components) and the decryption proofs are attacked.
  */
 
 #include <cmath>
@@ -29,9 +36,12 @@
 #include <vector>
 #include <gmp.h>
 #include <sys/random.h>
+#include <sys/resource.h>
+#include <algorithm>
 
 #include "test.h"
 #include "improved/scheme.hpp"
+#include "improved/mixlnp.h"
 
 using namespace imp;
 
@@ -45,6 +55,7 @@ using namespace imp;
 #error "improved: a vote is one bit of m in {0,1}^256, and the tests use NCAND + 1 (NCAND from 1 to 255)"
 #endif
 #define PARTIES 4
+#define MIXERS 4
 
 static double now(void) {
 	struct timespec ts;
@@ -71,6 +82,84 @@ static void rq_random(poly & a) {
 	for (int i = 0; i < N; i++) {
 		a.c[i] = uniform_below(Q);
 	}
+}
+
+/* The test of [BLM25]'s attack: a square root of -1 mod q (q = 5 mod 8). */
+static uint64_t powmod(uint64_t a, uint64_t e) {
+	uint64_t r = 1;
+	while (e) {
+		if (e & 1) {
+			r = (uint64_t) ((u128) r * a % Q);
+		}
+		a = (uint64_t) ((u128) a * a % Q);
+		e >>= 1;
+	}
+	return r;
+}
+
+static uint64_t sqrt_minus_one(void) {
+	for (uint64_t g = 2;; g++) {
+		if (powmod(g, (Q - 1) / 2) == Q - 1) {
+			return powmod(g, (Q - 1) / 4);
+		}
+	}
+}
+
+/* X^256 + 1 = (X^128 - a)(X^128 + a): x mod (X^128 -+ a) = lo +- a hi. Swap
+ * the components mod (X^128 - a) of x and y. */
+static void crt_swap(poly & x, poly & y, uint64_t a) {
+	const uint64_t inv2 = (Q + 1) / 2, inv2a = powmod((uint64_t) ((u128) 2 * a % Q), Q - 2);
+	for (int k = 0; k < N / 2; k++) {
+		uint64_t ax = (uint64_t) ((u128) a * x.c[k + N / 2] % Q);
+		uint64_t ay = (uint64_t) ((u128) a * y.c[k + N / 2] % Q);
+		uint64_t x1 = rq_addc(x.c[k], ax), x2 = rq_subc(x.c[k], ax);
+		uint64_t y1 = rq_addc(y.c[k], ay), y2 = rq_subc(y.c[k], ay);
+		/* x' = (x1, y2), y' = (y1, x2) */
+		x.c[k] = (uint64_t) ((u128) rq_addc(x1, y2) * inv2 % Q);
+		x.c[k + N / 2] = (uint64_t) ((u128) rq_subc(x1, y2) * inv2a % Q);
+		y.c[k] = (uint64_t) ((u128) rq_addc(y1, x2) * inv2 % Q);
+		y.c[k + N / 2] = (uint64_t) ((u128) rq_subc(y1, x2) * inv2a % Q);
+	}
+}
+
+static bool ct_same(const ct_t & a, const ct_t & b) {
+	for (int e = 0; e < K; e++) {
+		if (!rq_equal(a.u[e], b.u[e])) {
+			return false;
+		}
+	}
+	return rq_equal(a.v, b.v);
+}
+
+/* The flawed check: compressions x = sum_e gamma_e c_e in R_q with ring
+ * challenges, and prod (rho - x) over each list. True if they agree. */
+static bool ring_check(const std::vector < ct_t > &a, const std::vector < ct_t > &b) {
+	poly gamma[K + 1], rho, pa, pb, x, t;
+
+	for (int e = 0; e <= K; e++) {
+		rq_random(gamma[e]);
+	}
+	rq_random(rho);
+	rq_zero(pa);
+	pa.c[0] = 1;
+	pb = pa;
+	for (size_t i = 0; i < a.size(); i++) {
+		for (int side = 0; side < 2; side++) {
+			const ct_t & c = side == 0 ? a[i] : b[i];
+			rq_mul(x, gamma[K], c.v);
+			for (int e = 0; e < K; e++) {
+				rq_mul(t, gamma[e], c.u[e]);
+				rq_add(x, x, t);
+			}
+			rq_sub(t, rho, x);
+			if (side == 0) {
+				rq_mul(pa, pa, t);
+			} else {
+				rq_mul(pb, pb, t);
+			}
+		}
+	}
+	return rq_equal(pa, pb);
 }
 
 /* The context a key proof is bound to: the election and the trustee. */
@@ -257,6 +346,8 @@ static void test(void) {
 			keyproof_bytes = 0;
 	double t0, t_keygen = 0, t_keyproof = 0, t_keycheck = 0, t_cast, t_board = 0,
 			t_dec = 0;
+	double t_reenc[MIXERS] = { }, t_mprove[MIXERS] = { }, t_mverify[MIXERS] = { };
+	int mix_restarts = 0;
 
 	entropy(rho, sizeof(rho));
 	entropy(eid, sizeof(eid));
@@ -551,11 +642,263 @@ static void test(void) {
 		TEST_ASSERT(ok, end);
 	} TEST_END;
 
-	/* Threshold decryption. Each trustee reads the ballots from the board,
-	 * posts its partial decryptions batch by batch with a proof of each. */
+	/* Mixing. L_0 is the accepted ballots; mixer t reads L_{t-1} from bytes,
+	 * re-encrypts and permutes it, posts L_t and its proof. */
+	static std::vector < ct_t > L[MIXERS + 1];
+	static std::vector < uint8_t > Lbytes[MIXERS + 1], mixproof[MIXERS];
+	static std::vector < int > mperm[MIXERS];
+	static std::vector < rand_t > mrand[MIXERS];
+	static mix_timing_t mtm[MIXERS];
+
+	L[0].resize(MSGS);
 	for (int i = 0; i < MSGS; i++) {
 		std::vector < uint8_t > pf;
-		get_ballot(bct[i], pf, board[i]);
+		get_ballot(L[0][i], pf, board[i]);
+	}
+	put_list(Lbytes[0], L[0]);
+	ok = true;
+	for (int t = 1; t <= MIXERS; t++) {
+		std::vector < ct_t > in;
+
+		ok &= get_list(in, MSGS, Lbytes[t - 1]);
+		t0 = now();
+		mix_restarts += mix_shuffle(L[t], mperm[t - 1], mrand[t - 1], pp, pk, in);
+		t_reenc[t - 1] = now() - t0;
+		t0 = now();
+		ok &= mix_prove(mixproof[t - 1], pp, pk, in, L[t], mperm[t - 1],
+				mrand[t - 1], eid, t, true, &mtm[t - 1]);
+		t_mprove[t - 1] = now() - t0;
+		Lbytes[t].clear();
+		put_list(Lbytes[t], L[t]);
+	}
+
+	TEST_ONCE("every mixer re-encrypts, permutes and proves its list") {
+		TEST_ASSERT(ok, end);
+	} TEST_END;
+
+	TEST_ONCE("every mixer's proof verifies, lists and proof from bytes") {
+		ok = true;
+		for (int t = 1; t <= MIXERS; t++) {
+			std::vector < ct_t > in, out;
+
+			t0 = now();
+			ok &= get_list(in, MSGS, Lbytes[t - 1]) && get_list(out, MSGS, Lbytes[t]);
+			ok &= mix_verify(mixproof[t - 1], pp, pk, in, out, eid, t);
+			t_mverify[t - 1] = now() - t0;
+		}
+		TEST_ASSERT(ok, end);
+	} TEST_END;
+
+	TEST_ONCE("comp(c' - Enc_0(r')) is linear in r' as the statement says") {
+		/* comp(c'_i) - sum_j (G_j w_j + H_j sigma(w_j)) = comp(c_perm(i)),
+		 * and the linear part is comp(Enc_0(r')) */
+		mix_chal_t ch;
+		p128 G[MIX_NW], H[MIX_NW], xo, xi, lin, y, e;
+		uint8_t H0[32];
+		ct_t z;
+		uint8_t zero[N] = { };
+
+		entropy(H0, sizeof(H0));
+		mix_challenges(ch, H0);
+		mix_gh(G, H, ch, pp, pk);
+		ok = true;
+		for (int i = 0; i < MSGS; i++) {
+			mix_compress(xo, ch, L[1][i]);
+			mix_compress(xi, ch, L[0][mperm[0][i]]);
+			mix_lin(lin, G, H, mrand[0][i]);
+			p128_sub(y, xo, lin);
+			ok &= p128_equal(y, xi);
+			encrypt(z, pp, pk, mrand[0][i], zero);
+			mix_compress(e, ch, z);
+			ok &= p128_equal(e, lin);
+		}
+		TEST_ASSERT(ok, end);
+	} TEST_END;
+
+	/* The attacks run on a list of MIX_BATCH + 4 ballots (two batches, the
+	 * second padded) so that each forged proof is cheap; an honest mix of it
+	 * is the starting point. */
+	{
+	const int NA = std::min(MSGS, MIX_BATCH + 4);
+	std::vector < ct_t > inA(L[0].begin(), L[0].begin() + NA), outA;
+	std::vector < int > permA;
+	std::vector < rand_t > rA;
+	std::vector < uint8_t > pA;
+
+	mix_shuffle(outA, permA, rA, pp, pk, inA);
+
+	TEST_ONCE("a mixer that changes one output is rejected") {
+		std::vector < ct_t > out = outA;
+		std::vector < uint8_t > pf;
+
+		TEST_ASSERT(mix_prove(pA, pp, pk, inA, outA, permA, rA, eid, 1), end);
+		TEST_ASSERT(mix_verify(pA, pp, pk, inA, outA, eid, 1), end);
+		out[NA - 1].v.c[3] = rq_addc(out[NA - 1].v.c[3], 1);
+		/* the honest proof for the changed list */
+		TEST_ASSERT(!mix_verify(pA, pp, pk, inA, out, eid, 1), end);
+		/* an honest prover refuses it, a forged proof does not verify */
+		TEST_ASSERT(!mix_prove(pf, pp, pk, inA, out, permA, rA, eid, 1), end);
+		TEST_ASSERT(mix_prove(pf, pp, pk, inA, out, permA, rA, eid, 1, false), end);
+		TEST_ASSERT(!mix_verify(pf, pp, pk, inA, out, eid, 1), end);
+	} TEST_END;
+
+	TEST_ONCE("a mixer that replaces a ballot with its own is rejected") {
+		std::vector < ct_t > out = outA;
+		std::vector < rand_t > r = rA;
+		std::vector < uint8_t > pf;
+		uint8_t m[N];
+
+		/* output 0 becomes the mixer's own vote, with its randomness as
+		 * the witness: a valid ciphertext, but no input's re-encryption */
+		make_vote(m, (votes[permA[0]] + 1) % NCAND);
+		sample_rand(r[0]);
+		encrypt(out[0], pp, pk, r[0], m);
+		TEST_ASSERT(!mix_prove(pf, pp, pk, inA, out, permA, r, eid, 1), end);
+		TEST_ASSERT(mix_prove(pf, pp, pk, inA, out, permA, r, eid, 1, false), end);
+		TEST_ASSERT(!mix_verify(pf, pp, pk, inA, out, eid, 1), end);
+	} TEST_END;
+
+	TEST_ONCE("a mixer that duplicates one input and drops another is rejected") {
+		std::vector < ct_t > out = outA;
+		std::vector < int > perm = permA;
+		std::vector < uint8_t > pf;
+
+		/* output 1 re-encrypts output 0's input; input perm[1] is dropped;
+		 * every output is a re-encryption of some input */
+		perm[1] = perm[0];
+		reencrypt(out[1], pp, pk, inA[perm[1]], rA[1]);
+		TEST_ASSERT(!mix_prove(pf, pp, pk, inA, out, perm, rA, eid, 1), end);
+		TEST_ASSERT(mix_prove(pf, pp, pk, inA, out, perm, rA, eid, 1, false), end);
+		TEST_ASSERT(!mix_verify(pf, pp, pk, inA, out, eid, 1), end);
+	} TEST_END;
+
+	TEST_ONCE("re-encryption randomness over R1 cannot be proven") {
+		std::vector < ct_t > out = outA;
+		std::vector < rand_t > r = rA;
+		std::vector < uint8_t > pf;
+
+		/* twice the honest randomness: ||2 r'||_2^2 = 4 ||r'||_2^2 > R1^2
+		 * for any r' of norm above R1 / 2 (honest ones are near 0.8 R1) */
+		for (int e = 0; e < NR; e++) {
+			for (int c = 0; c < N; c++) {
+				r[0].r[e][c] *= 2;
+			}
+		}
+		TEST_ASSERT(l2sq128(&r[0].r[0][0], NR * N) > RAND_L2SQ, end);
+		reencrypt(out[0], pp, pk, inA[permA[0]], r[0]);
+		TEST_ASSERT(!mix_prove(pf, pp, pk, inA, out, permA, r, eid, 1), end);
+		TEST_ASSERT(!mix_prove(pf, pp, pk, inA, out, permA, r, eid, 1, false), end);
+		/* the honest proof does not cover it either */
+		TEST_ASSERT(!mix_verify(pA, pp, pk, inA, out, eid, 1), end);
+	} TEST_END;
+
+	TEST_ONCE("the [BLM25] CRT-component swap passes a ring check, not ours") {
+		/* X^256 + 1 = (X^128 - a)(X^128 + a) mod q, a^2 = -1. Outputs 0
+		 * and 1 re-encrypt the inputs perm[0] and perm[1] with the component
+		 * mod (X^128 - a) of every ring element swapped between them. Then c''_i = c'_i - Enc_0(r'_i) is no longer a permutation
+		 * of the inputs, but componentwise it is one, which any R_q-linear
+		 * compression with ring challenges cannot see. */
+		std::vector < ct_t > out = outA, cpp(NA);
+		std::vector < uint8_t > pf;
+		uint64_t a = sqrt_minus_one();
+		uint8_t zero[N] = { };
+
+		{
+			/* the mixer re-encrypts the two mixed inputs honestly */
+			ct_t m0 = inA[permA[0]], m1 = inA[permA[1]];
+			for (int e = 0; e <= K; e++) {
+				poly &x = e < K ? m0.u[e] : m0.v;
+				poly &y = e < K ? m1.u[e] : m1.v;
+				crt_swap(x, y, a);
+			}
+			reencrypt(out[0], pp, pk, m0, rA[0]);
+			reencrypt(out[1], pp, pk, m1, rA[1]);
+		}
+		for (int i = 0; i < NA; i++) {
+			ct_t z;
+			encrypt(z, pp, pk, rA[i], zero);
+			for (int e = 0; e < K; e++) {
+				rq_sub(cpp[i].u[e], out[i].u[e], z.u[e]);
+			}
+			rq_sub(cpp[i].v, out[i].v, z.v);
+		}
+		/* not a permutation of the inputs */
+		bool found = false;
+		for (int j = 0; j < NA; j++) {
+			found |= ct_same(cpp[0], inA[j]);
+		}
+		TEST_ASSERT(!found, end);
+		/* the ring-valued check of [ABGS23] passes */
+		TEST_ASSERT(ring_check(inA, cpp), end);
+		/* ours does not: the products over F_{p^64} differ */
+		{
+			mix_chal_t ch;
+			uint8_t H0[32];
+			p128 Px, Py, x, t;
+
+			entropy(H0, sizeof(H0));
+			mix_challenges(ch, H0);
+			p128_one(Px);
+			p128_one(Py);
+			for (int i = 0; i < NA; i++) {
+				mix_compress(x, ch, inA[i]);
+				p128_sub(t, ch.rho, x);
+				p128_mul(Px, Px, t);
+				mix_compress(x, ch, cpp[i]);
+				p128_sub(t, ch.rho, x);
+				p128_mul(Py, Py, t);
+			}
+			TEST_ASSERT(!p128_equal(Px, Py), end);
+		}
+		/* and the mixer cannot prove it */
+		TEST_ASSERT(!mix_prove(pf, pp, pk, inA, out, permA, rA, eid, 1), end);
+		TEST_ASSERT(mix_prove(pf, pp, pk, inA, out, permA, rA, eid, 1, false), end);
+		TEST_ASSERT(!mix_verify(pf, pp, pk, inA, out, eid, 1), end);
+	} TEST_END;
+
+	TEST_ONCE("a mixing proof does not verify for another mixer, list or election") {
+		uint8_t eid2[16];
+		std::vector < ct_t > out = L[1];
+
+		/* mixer 1's proof as mixer 2's */
+		TEST_ASSERT(!mix_verify(mixproof[0], pp, pk, L[0], L[1], eid, 2), end);
+		/* for mixer 2's lists */
+		TEST_ASSERT(!mix_verify(mixproof[0], pp, pk, L[1], L[2], eid, 1), end);
+		/* with two outputs swapped */
+		std::swap(out[0], out[MSGS - 1]);
+		TEST_ASSERT(MSGS < 2 || !mix_verify(mixproof[0], pp, pk, L[0], out, eid, 1), end);
+		/* in another election */
+		memcpy(eid2, eid, 16);
+		eid2[5] ^= 1;
+		TEST_ASSERT(!mix_verify(mixproof[0], pp, pk, L[0], L[1], eid2, 1), end);
+		/* the attack list's proof for the full list's first mixer */
+		TEST_ASSERT(!mix_verify(pA, pp, pk, L[0], L[1], eid, 1), end);
+	} TEST_END;
+
+	TEST_ONCE("a mixing proof with a byte appended is refused") {
+		std::vector < uint8_t > pf = pA;
+		std::vector < ct_t > out;
+
+		pf.push_back(0);
+		TEST_ASSERT(!mix_verify(pf, pp, pk, inA, outA, eid, 1), end);
+		pf.resize(pA.size() - 1);
+		TEST_ASSERT(!mix_verify(pf, pp, pk, inA, outA, eid, 1), end);
+		/* and a list with a byte appended is refused */
+		std::vector < uint8_t > lb = Lbytes[1];
+		lb.push_back(0);
+		TEST_ASSERT(!get_list(out, MSGS, lb), end);
+	} TEST_END;
+
+	}
+
+	/* Threshold decryption. Each trustee reads the last mixer's list L_4,
+	 * posts its partial decryptions batch by batch with a proof of each. */
+	{
+		std::vector < ct_t > l4;
+		get_list(l4, MSGS, Lbytes[MIXERS]);
+		for (int i = 0; i < MSGS; i++) {
+			bct[i] = l4[i];
+		}
 	}
 	ok = true;
 	for (int j = 0; j < PARTIES; j++) {
@@ -602,6 +945,10 @@ static void test(void) {
 	} TEST_END;
 
 	TEST_ONCE("the partial decryptions combine to every vote") {
+		/* L_4 is permuted: each combination is checked against the
+		 * whole-key decryption of the same ciphertext, and the tally below
+		 * against the votes cast */
+		uint8_t plain2[N];
 		ok = true;
 		t0 = now();
 		for (int i = 0; i < MSGS; i++) {
@@ -610,12 +957,15 @@ static void test(void) {
 				d[j] = dread[j][i];
 			}
 			eps_max = std::max(eps_max, combine(plain, bct[i], d, PARTIES));
-			ok &= memcmp(plain, vote_m[i], N) == 0;
+			t_combine += now() - t0;
+			decrypt(plain2, bct[i], skh);
+			t0 = now();
+			ok &= memcmp(plain, plain2, N) == 0;
 			int v = vote_of(plain, NCAND);
 			ok &= v >= -1;
 			count[v < 0 ? NCAND : v]++;
 		}
-		t_combine = now() - t0;
+		t_combine += now() - t0;
 		TEST_ASSERT(ok, end);
 		/* and the noise is within the proven bound */
 		TEST_ASSERT(4 * (uint64_t) eps_max < Q, end);
@@ -841,6 +1191,44 @@ static void test(void) {
 			imp_proof_len(IMP_DEC), (double) POLY_BYTES,
 			(double) dec_proof_bytes / (PARTIES * MSGS),
 			(POLY_BYTES + (double) dec_proof_bytes / (PARTIES * MSGS)) / 1000.0);
+	printf("    mixing: %d mixers, batches of %d (%d per mixer, the last %s); "
+			"randomness restarts %d (of %d)\n", MIXERS, MIX_BATCH,
+			mix_batches(MSGS), MSGS % MIX_BATCH ? "padded" : "full",
+			mix_restarts, MIXERS * MSGS);
+	for (int t = 0; t < MIXERS; t++) {
+		const int nb = mix_batches(MSGS);
+		printf("    timing, mixer %d: re-encrypt and permute %.2f ms per ballot; "
+				"prove %.2f s per batch, %.1f ms per ballot (tA1 %.2f s, "
+				"challenges and products %.2f s, LNP %.2f s in all); verify %.2f s "
+				"per batch, %.1f ms per ballot\n", t + 1,
+				1e3 * t_reenc[t] / MSGS, t_mprove[t] / nb, 1e3 * t_mprove[t] / MSGS,
+				mtm[t].commit, mtm[t].chal, mtm[t].prove, t_mverify[t] / nb,
+				1e3 * t_mverify[t] / MSGS);
+	}
+	{
+		const int nb = mix_batches(MSGS);
+		size_t all = 0, cb = (size_t) (nb - 1) * POLY_BYTES;
+		for (int t = 0; t < MIXERS; t++) {
+			all += mixproof[t].size();
+		}
+		double per = (double) all / MIXERS;
+		double lnp = (per - cb - 4.0 * nb) / nb;
+		printf("    sizes, per mixer: list %zu B (%zu B per ciphertext); proof "
+				"%.0f B: %.0f B per batch proof (LaZer's estimate %zu B) and %zu B "
+				"of boundary commitments; per ballot %.1f B = %.2f KB (proof) + "
+				"%.2f KB (ciphertext)\n", Lbytes[1].size(), Lbytes[1].size() / MSGS,
+				per, lnp, imp_mix_proof_estimate(), cb, per / MSGS, per / MSGS / 1000.0,
+				Lbytes[1].size() / 1000.0 / MSGS);
+		printf("    the note's estimate: 11.11 KB per ballot per mixer for the "
+				"re-encryption proof alone (lin-codegen at DELTA 1.0044, without "
+				"the grand product); here %.2f KB at DELTA 1.0036 with it\n",
+				per / MSGS / 1000.0);
+	}
+	{
+		struct rusage ru;
+		getrusage(RUSAGE_SELF, &ru);
+		printf("    peak memory %.2f GB\n", ru.ru_maxrss / 1048576.0);
+	}
 	printf("    correctness: max ||eps||_inf = %lld = 2^%.2f; q/4 = %.0f = 2^%.2f "
 			"(%.4f%% of it); proven bound 2KR + R + 4 B_E = %.6g (R = 5 R1)\n",
 			(long long) eps_max, log2((double) eps_max), Q / 4.0, log2(Q / 4.0),
@@ -853,9 +1241,10 @@ int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	rq_init();
 	imp_lnp_setup();
+	imp_mix_setup();
 
-	printf("\n** Tests of the improved scheme, stages 1-2 (keys, ballots, "
-			"threshold decryption):\n\n");
+	printf("\n** Tests of the improved scheme, stages 1-3 (keys, ballots, "
+			"mixing, threshold decryption):\n\n");
 	test_arith();
 	test();
 	return test_failures() != 0;

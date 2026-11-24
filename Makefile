@@ -188,7 +188,7 @@ pibnd: src/pibnd.cpp $(OBJ)/sample_z_small.o $(OBJ)/sample_z_large.o $(COMMON) $
 # parameters generated from lazer/improved_{key,ballot,dec}.py
 # by LaZer's lin-codegen.sage. It needs neither FLINT nor BLAKE3.
 IMP_OBJ  = $(OBJ)/improved-rq.o $(OBJ)/improved-scheme.o $(OBJ)/improved-flood.o \
-	   $(OBJ)/improved-lnp.o
+	   $(OBJ)/improved-mix.o $(OBJ)/improved-lnp.o $(OBJ)/improved-mixlnp.o
 
 $(OBJ)/improved-%.o: src/improved/%.cpp $(STAMP) | $(OBJ)
 	$(CPP) $(CFLAGS) -c $< -o $@
@@ -196,6 +196,13 @@ $(OBJ)/improved-%.o: src/improved/%.cpp $(STAMP) | $(OBJ)
 $(OBJ)/improved-lnp.o: src/improved/lnp.c include/improved/lnp.h \
 		lazer/improved_key.h lazer/improved_ballot.h lazer/improved_dec.h \
 		$(LAZER_LIB) | $(OBJ)
+	$(CC) $(CCFLAGS) -c $< -o $@
+
+# The mixing proof drives LaZer's LNP toolbox directly (quadratic relations),
+# with parameters lazer/improved_mix.h from lazer/improved_mix.py by the local
+# copy of the toolbox codegen in lazer/codegen/ (see PLAN-IMPROVED.md).
+$(OBJ)/improved-mixlnp.o: src/improved/mixlnp.c include/improved/mixlnp.h \
+		include/improved/lnp.h lazer/improved_mix.h $(LAZER_LIB) | $(OBJ)
 	$(CC) $(CCFLAGS) -c $< -o $@
 
 improved: src/improved/improved.cpp $(IMP_OBJ) $(OBJ)/sample_z_small.o \

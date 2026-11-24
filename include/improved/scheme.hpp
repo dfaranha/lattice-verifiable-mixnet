@@ -185,6 +185,87 @@ void decrypt(uint8_t m[N], const ct_t & c, const std::array < ntt_pre, K > &sh);
 /** The candidate a plaintext votes for, -1 for blank, -2 if not a vote. */
 int vote_of(const uint8_t m[N], int ncand);
 
+/* ---------------------------------------------------------------------- */
+/* Mixing (src/improved/mix.cpp; PLAN-IMPROVED.md, "Stage 3: design")     */
+/* ---------------------------------------------------------------------- */
+
+/* The ring of the mixing proof, R_p^(128) = Z_p[Y]/(Y^128 + 1), and the
+ * batches: as include/improved/mixlnp.h. */
+static constexpr int MIX_DEG = 128;
+static constexpr int MIX_BATCH = 16;
+static constexpr int MIX_NW = 30;		/* r' as elements of degree 128 */
+static constexpr int MIX_LAMC = 17;	/* the boundary commitments' randomness */
+static constexpr int MIX_NC = 2 * (K + 1);	/* a ciphertext, in degree 128 */
+
+/** An element of R_p^(128), coefficients in [0, q). */
+struct p128 {
+	uint64_t c[MIX_DEG];
+};
+
+/** The challenges of a mixing proof: rho, gamma, delta (with their NTTs). */
+struct mix_chal_t {
+	p128 rho, gamma[MIX_NC], delta[MIX_NC];
+	ntt_pre gh[MIX_NC], dh[MIX_NC];
+};
+
+/** Prover time by phase, seconds. */
+struct mix_timing_t {
+	double commit = 0, chal = 0, prove = 0;
+};
+
+void p128_zero(p128 & a);
+void p128_one(p128 & a);
+void p128_add(p128 & r, const p128 & a, const p128 & b);
+void p128_sub(p128 & r, const p128 & a, const p128 & b);
+void p128_mul(p128 & r, const p128 & a, const p128 & b);
+/** sigma: Y -> Y^{-1}. */
+void p128_sigma(p128 & r, const p128 & a);
+bool p128_equal(const p128 & a, const p128 & b);
+/** a = a_0(X^2) + X a_1(X^2). */
+void split(p128 & a0, p128 & a1, const poly & a);
+
+/** The challenges from the transcript hash H0. */
+void mix_challenges(mix_chal_t & ch, const uint8_t H0[32]);
+/** comp(c) = sum_k gamma_k C_k + delta_k sigma(C_k), C_k the 16 elements of c. */
+void mix_compress(p128 & r, const mix_chal_t & ch, const ct_t & c);
+/** G, H with comp(Enc_0(r')) = sum_j G_j w_j + H_j sigma(w_j). */
+void mix_gh(p128 G[MIX_NW], p128 H[MIX_NW], const mix_chal_t & ch,
+		const params_t & pp, const pubkey_t & pk);
+/** sum_j G_j w_j + H_j sigma(w_j) for the pieces w of r'. */
+void mix_lin(p128 & r, const p128 G[MIX_NW], const p128 H[MIX_NW], const rand_t & rr);
+
+/** r = c + Enc_0(r'). */
+void reencrypt(ct_t & r, const params_t & pp, const pubkey_t & pk,
+		const ct_t & c, const rand_t & rr);
+/** A uniform permutation and fresh r' (rejected past R1): out[i] = in[perm[i]]
+ * + Enc_0(r[i]). Returns the restarts of the randomness. */
+int mix_shuffle(std::vector < ct_t > &out, std::vector < int > &perm,
+		std::vector < rand_t > &r, const params_t & pp, const pubkey_t & pk,
+		const std::vector < ct_t > &in);
+/** Batches of a list of n. */
+int mix_batches(int n);
+double mix_now(void);
+
+/**
+ * Mixer t's proof that out is a re-encryption-permutation of in, bound to
+ * (eid, t, in, out). With check, refuses (false, no proof) unless out[i] =
+ * in[perm[i]] + Enc_0(r[i]) for a permutation perm; without, it runs the
+ * prover on whatever it is given (for the tests: a false statement makes a
+ * proof that does not verify). Always refuses r' past R1.
+ */
+bool mix_prove(std::vector < uint8_t > &proof, const params_t & pp,
+		const pubkey_t & pk, const std::vector < ct_t > &in,
+		const std::vector < ct_t > &out, const std::vector < int > &perm,
+		const std::vector < rand_t > &r, const uint8_t eid[16], int t,
+		bool check = true, mix_timing_t * tm = nullptr);
+bool mix_verify(const std::vector < uint8_t > &proof, const params_t & pp,
+		const pubkey_t & pk, const std::vector < ct_t > &in,
+		const std::vector < ct_t > &out, const uint8_t eid[16], int t);
+
+/** A list as posted: n ciphertexts (u, v); get_list refuses any other length. */
+void put_list(std::vector < uint8_t > &out, const std::vector < ct_t > &L);
+bool get_list(std::vector < ct_t > &L, size_t n, const std::vector < uint8_t > &in);
+
 /* Bytes. Ring elements are packed in base q, POLY_BYTES each; a reader
  * refuses a short input or a non-canonical encoding. */
 void put_poly(std::vector < uint8_t > &out, const poly & a);

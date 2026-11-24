@@ -38,7 +38,7 @@ different scheme.*
 |---|---|---|
 | 1 | Encryption, keys, ballots **(done, see below)** | MLWE arithmetic for N = 256 and this q; key generation without a dealer (commit to H(b_j), reveal b_j, LNP proof of b_j = A s_j + e_j with norm <= K/2); voter encryption with Gaussian randomness rejected at R1; the LaZer ballot proof (exact l2 on r, binary m), bound to (eid, voter, u, v) |
 | 2 | Decryption **(done, see below)** | E' from a PRF keyed per server, rejected at ||E'||_2 <= B_E; partial decryptions; LNP proofs in batches of 64 (share relation, its norm, the decryption equation, exact l2 on E'); combining and decoding |
-| 3 | Mixing | re-encryption with LNP exact-l2 bounds; the grand-product shuffle argument over Z_q (7 repetitions, ciphertexts compressed to scalars, running products); batches of 64 |
+| 3 | Mixing **(done, see below)** | re-encryption with LNP exact-l2 bounds; the grand-product shuffle argument over Z_q (7 repetitions, ciphertexts compressed to scalars, running products); batches of 64 |
 | 4 | Tests and measurements | attack tests as in the other codebases; 64/256/1000 votes on alice |
 
 ## Stage 1: done (2026-11-23)
@@ -94,3 +94,154 @@ Threshold decryption with flooding, in the same binary: `src/improved/flood.cpp`
   padded batch of 36). Honest noise max ||eps||_inf = 2^30.5, about 8% of q/4.
 - Timings (i7-10510U, not alice, one core): prove 7-13 s per batch, verify 5.4 s per batch; partial
   decryption 0.6 ms per ballot; peak memory 0.67 GB at MSGS = 64.
+
+## Stage 3: design of the mixing proof (2026-11-24, before coding)
+
+Written before the code, as asked; the measured numbers are in "Stage 3: done" below.
+
+**Why not lin-codegen.** lin-codegen proves `A w + t = 0` over R_q, linear over the ring.
+The grand product needs (i) products of two committed values, P_{i-1} y_i, and (ii) a
+compression of each ciphertext that mixes its CRT components. Over R_q, q = 5 mod 8, X^256 + 1
+has two factors, and any R-linear map acts on them separately: that is exactly [BLM25]'s attack
+(swap one component between two ciphertexts). A map that mixes them needs the automorphism
+sigma: X -> X^{-1} (which swaps the two factors) or coefficient extraction, neither of which is
+R-linear. So lin-codegen can express neither the products nor a sound compression. LaZer's
+**LNP toolbox** (`lnp_tbox_prove` / `lnp_tbox_verify`, `src/lnp-tbox.c`, parameters from
+`scripts/lnp-tbox-codegen.sage`) proves, for a committed (s1 short, m arbitrary), quadratic
+equations over R_Q in the vector (s1, sigma(s1), m, sigma(m)), exact l2 norms on parts of s1, and
+binarity: everything the argument needs. We drive it directly, as karuta-voting's shuffle does.
+No change to LaZer; the codegen is a local copy (`lazer/codegen/`, see below).
+
+**Rings and moduli.** The proof ring is R_Q^(d) = Z_Q[Y]/(Y^128 + 1), d = 128, with
+**Q = p q'**, p = 78029075837 the scheme's modulus and q' a 16-bit prime, both = 5 mod 8 (LNP
+needs each factor to split Y^128 + 1 into two). A relation f = 0 mod p is proven as q' f = 0
+mod Q, which holds iff f = 0 mod p: no quotient witnesses and no bound on the size of m
+(the note's "Statements modulo q live in Q_pi = q q'"). An element a of R_p (degree 256) is two
+elements of R^(128): a = a_0(X^2) + X a_1(X^2); a product by a public c is the 2 x 2 matrix
+((c_0, Y c_1), (c_1, c_0)). A ciphertext (u, v) is 16 elements C_0..C_15 of R_p^(128); the
+randomness r' (15 elements of R_p) is 30 elements w_0..w_29; Enc_0 is a 16 x 30 matrix M over
+R_p^(128) (from A^T, b^T and identities), C'' = C' - M w.
+
+**Compression and challenges (one repetition, over a field of size p^64).** In R_p^(128) = F_1 x
+F_2, F_i = F_{p^64}, sigma swaps F_1 and F_2. For a ciphertext c,
+
+    comp(c) = sum_k gamma_k C_k + delta_k sigma(C_k)   in R_p^(128),
+
+with gamma, delta in (R_p^(128))^16 and rho in R_p^(128) from the Fiat-Shamir hash. The F_1
+component of comp(c) is <(gamma^(1), delta^(1)), V(c)>, where V(c) = (C_k mod f_1, sigma(C_k)
+mod f_1)_k in F_1^32 is an injective Z_p-linear image of the whole coefficient vector (sigma(C)
+mod f_1 is C mod f_2, mapped to F_1). With x_i = comp(c_i) (public) and y_i = comp(c''_i) =
+comp(c'_i) - sum_j (G_j w_{i,j} + H_j sigma(w_{i,j})), G_j = sum_k gamma_k M_kj,
+H_j = sum_k delta_k sigma(M_kj) (linear in the committed w), the polynomial
+prod_i (X - <Y, V(c_i)>) - prod_i (X - <Y, V(c''_i)>) in F_1[X, Y_1..Y_32] is zero iff the
+multisets {c_i} and {c''_i} agree (F_1[X, Y] is a UFD, the factors are distinct irreducibles), and
+it has degree n. Schwartz-Zippel over F_1 at the uniform (rho^(1), gamma^(1), delta^(1)): a
+mixer whose output is not a re-encryption-permutation passes with probability at most
+n / p^64 < 2^-2290 per challenge, so **one repetition** replaces the note's seven over Z_p (which
+needed (n/p)^7 = 2^-130). Ring-valued challenges without sigma would be [BLM25]'s flaw; the
+test suite runs that attack against both.
+
+**The argument.** Mixer t, input L_{t-1} = (c_1..c_n), output L_t = (c'_1..c'_n), c'_i =
+c_{pi(i)} + Enc_0(r'_i), ||r'_i||_2^2 <= RAND_L2SQ, one permutation pi of the whole list.
+Outputs in batches of B = 16 (positions bB+1..bB+B; the last batch padded).
+
+1. Commit: for each batch b, the LNP toolbox's Ajtai commitment tA1_b to s1_b = (w of the
+   batch's B outputs, mu_{b-1}, mu_b) (and LaZer's slack polynomials for the exact norms), with
+   fresh s2_b: computed early with `abdlop_commit` (m = 0; tA1 does not depend on m), as in
+   karuta-voting. mu_b in {-1,0,1}^(17 d) is the randomness of the boundary commitment C_b;
+   mu_0 = mu_nb = 0.
+2. Challenges: (gamma, delta, rho) = XOF(H0), H0 = H(eid, t, n, L_{t-1}, L_t, tA1_1, ..., tA1_nb).
+3. Running products over the whole list: P_0 = 1, P_i = P_{i-1} (rho - y_i), so P_n =
+   prod_j (rho - x_j) =: Pi (the verifier computes Pi from L_{t-1}).
+4. Boundary commitments, for b = 1..nb-1: C_b = (<a_c, mu_b>, <b_c, mu_b> + P_{bB}) in
+   R_p^(128)^2 with a_c, b_c in (R_p^(128))^17 from a fixed seed (BDLOP over R_p, one Ajtai row).
+   C_0 = (0, 1) and C_nb = (0, Pi) are computed by the verifier, never sent.
+5. Proof of batch b: LNP toolbox, witness s1 = (w_b (30B), mu_{b-1}, mu_b), m = (P_prev,
+   P_{bB+1}, ..., P_{bB+B}) (l = B + 1), and the statement, every equation times q' mod Q:
+   - for a real slot i: P_i - rho P_{i-1} + x'_i P_{i-1} - sum_j G_j P_{i-1} w_{i,j}
+     - sum_j H_j P_{i-1} sigma(w_{i,j}) = 0 (x'_i = comp(c'_i), P_{prev} for the first slot);
+     60 quadratic terms (m x s1 and m x sigma(s1)), 2 linear; for a padded slot P_i - P_{i-1} = 0
+     (and w_i = 0);
+   - C_{b-1} opens to P_prev: <a_c, mu_{b-1}> = C_{b-1}^A, <b_c, mu_{b-1}> + P_prev = C_{b-1}^B;
+   - C_b opens to the last P: <a_c, mu_b> = C_b^A, <b_c, mu_b> + P_{bB+B} = C_b^B;
+   - exact l2: ||w_i||_2^2 <= RAND_L2SQ for each slot (B statements), ||mu||_2^2 <= 17 d (2).
+   Fiat-Shamir: H(H0, b, C_{b-1}, C_b) then LaZer's `abdlop_hashcomm` (tA1_b, tB_b), then the
+   toolbox's own challenges.
+6. Published: L_t, C_1..C_{nb-1}, and per batch the LNP proof (tA1, tB, h, c, hint, z1, z21, z3),
+   encoded as LaZer's `lnp.c` does. The verifier decodes all proofs, computes H0 from their tA1,
+   the challenges, Pi, C_0, C_nb, and checks every batch proof.
+
+**Soundness.** (a) Per batch, LNP knowledge soundness (error 2^-127 under the codegen's MSIS)
+gives s1_b, m_b satisfying every equation mod p and the exact norms. (b) s1_b is the opening of
+tA1_b, unique under MSIS, and tA1_b is hashed into H0: w_b, hence every c''_i, is fixed before
+(gamma, delta, rho). Without this the mixer could pick short r' after the challenges (the
+compressed equation y_i = target is a SIS instance with 256 equations in 3840 unknowns, easy).
+(c) Openings of C_b in proofs b and b+1: <a_c, mu - mu'> = 0 with ||mu - mu'|| <= 2 sqrt(17 d),
+an MSIS(1, 17, 2^6.54) instance at p (root Hermite factor 1.0016), so mu = mu' and the two
+P's agree mod p. C_0 forces mu_0 = 0 (else a short MSIS solution) and P_prev = 1 in batch 1;
+C_nb forces the last P = Pi. (d) The chain then gives prod_i (rho - y_i) = Pi = prod_j (rho - x_j)
+in R_p, in particular in F_1, and Schwartz-Zippel (above) gives multiset equality: c'_i -
+Enc_0(r'_i) = c_{pi(i)} for a bijection pi with ||r'_i||_2^2 <= RAND_L2SQ, exactly the relation.
+A cheating mixer can retry by changing tA1 (grinding H0): q_H n / p^64, negligible; the bound is
+the LNP knowledge error per batch.
+
+**Zero-knowledge.** The LNP proofs are simulatable under the codegen's MLWE (the hiding of
+tA1, tB). C_b is a BDLOP commitment over R_p with mu ternary of dimension 17 d = 2176 and two
+rows: MLWE(15, 2, [-1, 1]) at p, root Hermite factor 1.0034 (LaZer's estimator, the same rule
+as the toolbox's own kmlwe; 14 gives 1.00363, above the target). P_{bB} itself never appears in the clear: it would reveal the
+product over the inputs that went into the first bB outputs. Nothing else is published.
+
+**Deviations from the note, and why.**
+- One repetition over F_{p^64} (sigma-twisted ring compression) instead of seven over Z_p:
+  stronger (2^-2290 vs 2^-130 per challenge) and cheaper (one running product per ballot).
+- Running products are ring elements committed in the BDLOP part (one tB row per ballot) and r'
+  is proven by exact l2, not bit decompositions: the note's bit-level witness is for the
+  LaBRADOR stack; the plain-LNP stack proves exact l2 directly.
+- No ||r'||_inf <= 127 check: the proof does not need it (the correctness bound uses l2).
+- **Batches of B = 16, not 64.** The toolbox takes each exact-norm selection as a dense
+  n_i x m1 matrix (and copies its automorphism), so the memory of a batch proof grows with B^2:
+  a dense polynomial of the proof ring takes 4 KB with its CRT form, and at B = 16 the
+  selections and LaZer's copies took 2.1 GB (1 GB of it ours, then shared through one band
+  matrix); B = 64 would need about 16 GB. lin-codegen avoids this with index lists, but it
+  cannot state the argument. The batches are still linked into one permutation of the whole list.
+- The codegen is a local copy of LaZer's (`lazer/codegen/`, from the shared checkout at
+  d8e6219) with: the modulus pinned to Q = p q' (a composite q was not usable: its log2q1 path
+  fails), karuta-voting's F1 (the extension rows lext without the approximate infinity proof),
+  DELTA_TARGET honoured when the parameter file is loaded directly, and the report printed.
+
+## Stage 3: done (2026-11-24)
+
+Four mixers in the same binary: `src/improved/mix.cpp` (re-encryption, permutation, R_p^(128),
+compression, challenges, running products, boundary commitments, bytes), `src/improved/mixlnp.c`
+(LaZer's toolbox: commit, prove, verify, encoding), `include/improved/mixlnp.h`, parameters
+`lazer/improved_mix.{py,h,log}` from the local codegen `lazer/codegen/` (`cd lazer/codegen &&
+sage lnp-tbox-codegen.sage ../improved_mix.py`; LaZer's estimator is found through LAZER_DIR,
+default the shared checkout). The trustees now decrypt L_4.
+
+- Codegen (B = 16, d = 128, Q = p q' = 2^52.20, q' = 66293, DELTA 1.0036): m1 = 514 + 18 slack,
+  l = 17, m2 = 57, lambda = 8, D = 18; knowledge error 2^-127 under MSIS(11, 571, 2^38.97)
+  (root Hermite 1.003587), simulatable under MLWE(21, 36, [-1, 1]) (1.003458); stdev1 =
+  1.55 2^20; repetition rate 7.6; estimate 241.4 KiB per batch.
+- Measured: 236.8 KB per batch proof (tA1 6161 B of it), 3474 B of boundary commitments per
+  mixer at 64 ballots: **14.85 KB per ballot per mixer** (+ 9.26 KB ciphertext). The note's
+  11.11 KB is lin-codegen at DELTA 1.0044 for the re-encryption alone; lin-codegen for that
+  relation at b = 16 gives 215.6 KiB at 1.0036 (212.97 KiB at 1.0044) = 13.5 KiB = 13.8 KB per
+  ballot, so the grand product (one BDLOP row and one s2 element per ballot, the two mu of the
+  boundaries, the quadratic garbage) costs about 1 KB per ballot on top.
+- Timing (i7-10510U, one core): re-encrypt 1.2 ms per ballot; prove 7-8 s per batch (~0.5 s
+  per ballot); verify 5.0 s per batch (~0.31 s per ballot). Peak memory 1.83 GB (the toolbox's
+  dense norm selections; ours share one band matrix).
+- LaZer quirk handled (no change to LaZer): `lnp_tbox_prove` / `lnp_tbox_verify` overwrite
+  nrows, ncols and nelems_max of the input equations with those of their accumulators;
+  `stmt_clear` restores them before freeing (else `spolymat_free` reads past the array).
+- Tests: 42 (32 of stages 1-2 + 10): every mixer proves and verifies from bytes; the
+  compression's linear map against Enc_0; a changed output, a replaced ballot, a duplicated
+  input with a dropped one (prover refuses; a forged proof does not verify); r' past R1 cannot
+  be proven; [BLM25]'s swap of the CRT components mod X^128 -+ a between two re-encrypted inputs
+  passes the ring-valued check of [ABGS23] (products equal) but not ours (products differ, forged
+  proof rejected); a proof for another mixer, list (also two outputs swapped) or election, and
+  one with a byte appended or cut, are refused. All 42 pass at MSGS = 64 and MSGS = 100.
+- MSGS = 100: 7 batches per mixer (the last holds 4 and is padded, so costs a full proof):
+  16.65 KB per ballot per mixer; prove 7.5-10.3 s per batch, verify 5.0 s per batch; peak 1.84 GB.
+- Batch size: B = 32 would give 445.5 KiB per batch (13.9 KiB per ballot) but about twice the
+  memory; B = 8 gives 135.2 KiB (16.9 KiB per ballot) at roughly a third of it.
