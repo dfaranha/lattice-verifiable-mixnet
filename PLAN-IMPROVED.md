@@ -270,3 +270,120 @@ LaZer ballot proofs do not retry either and accepted every one of 1000 ballots: 
 far shorter. One thing not explained: the `-O2` diagnostic build aborted once with "corrupted
 double-linked list" in `lin_prover_clear`, after 4 and 14 batches in two runs; neither
 AddressSanitizer (33 batches) nor the release build (80 + 80 batches) reproduces it.
+
+## improved-zq: the note's shuffle argument (2026-11-30, design before coding)
+
+*Branch `improved-zq` (worktree `lattice-verifiable-mixnet-improved-zq`), a copy of `improved`
+at 022fd5b. It replaces the mixing proof of `improved` (sigma-twisted ring compression, one
+repetition over F_{p^64}) with the note's "Shuffle argument over Z_q" (7 repetitions,
+ciphertexts compressed to scalars on their coefficient vectors, scalar running products), so
+that the two can be compared. Everything else stays: re-encryption, the exact l2 bound on r'
+(LaZer's toolbox, as above), batches of B = 16 outputs linked by boundary commitments, tA1
+before the challenges, the provers' self-check and retry, the ballot and decryption parts.*
+
+**What has to be stated.** For each repetition tau = 0..6, gamma^(tau) in Z_p^{2048} (one
+coefficient per coefficient of a ciphertext (u, v), 8 N = 2048 at k = 7) and rho^(tau) in Z_p:
+x^(tau)_i = <gamma^(tau), c_i> (public), y^(tau)_i = <gamma^(tau), c''_i>, c''_i = c'_i -
+Enc_0(r'_i), and P^(tau)_0 = 1, P^(tau)_i = P^(tau)_{i-1} (rho^(tau) - y^(tau)_i), P^(tau)_n =
+prod_j (rho^(tau) - x^(tau)_j). In the proof ring R = Z_Q[Y]/(Y^128 + 1) (Q = p q' as before), a
+ciphertext is 16 elements C_0..C_15 and gamma is 16 elements g_0..g_15; for a, b in R,
+<a, b> (coefficient vectors) = ct(sigma(a) b), ct the constant coefficient, sigma: Y -> Y^{-1}.
+So
+
+    y_i = x'_i - ct(sum_j Gt_j w_{i,j}),   Gt_j = sum_k sigma(g_k) M_kj
+
+(M the 16 x 30 matrix of Enc_0 over R, w_{i,j} the 30 pieces of r'_i): **the compression is
+the constant coefficient of an R-linear function of the committed w**. Without sigma on the
+witness: the sigma is on the public gamma.
+
+**Scalars as constant ring elements.** Each P^(tau)_i of a batch is a ring element m_e of
+the BDLOP part m with m_e = P^(tau)_i (a constant). A product of two committed scalars
+P_{i-1} * y_i is then ct(m_{i-1} * sum_j Gt_j w_{i,j}), a quadratic term m x s1 of the
+toolbox, **provided m_{i-1} is constant**: otherwise its other coefficients enter the constant
+coefficient of the product (sum_t m_t (Gt w)_{-t}) and a cheater can set them to anything.
+So the statement also says that every committed P is constant mod p (127 linear constraints
+on each). This cannot be a ring equation (the solutions of A m + B sigma(m) = 0 form a module
+over the real subring, constants do not), so these are constant-coefficient ("eval")
+constraints too. Packing several scalars per element does not work for the products: the
+toolbox's quadratic forms ct(a x y), ct(a x sigma(y)) are Hankel / Toeplitz in the
+coefficients (256 dimensions per pair), and a product of a packed coefficient with a
+compression needs a rank-one form. So: **one ring element of m per P, 7 (B + 1) per batch**.
+
+**Why not LaZer's eval equations.** `lnp_tbox_prove` / `lnp_tbox_verify` take eval equations
+(R2prime, r1prime, r0prime, M) and fold them with LNP's lambda/2 garbage polynomials h_i. But
+`__schwartz_zippel_accumulate2` (src/lnp-tbox.c, unchanged since LaZer's first commit) draws
+one vector V of 2M challenges and adds the same combination to every one of the lambda/2
+accumulators: the lambda/2 checks are copies of one, and all eval equations together get two
+Z_Q constraints (the constant and the Y^64 coefficient). LNP's error q1^{-lambda} becomes about
+q1^{-2}: 2^-32 for equations that can fail mod q' = 66293, p^{-2} = 2^-72.4 for ours (scaled by
+q', they can only fail mod p). The older `lnp-tboxXXX.c` (not compiled) drew per-accumulator
+challenges; `lnp-quad-eval.c` does too. Not 128 bits, so **the shuffle's own eval constraints
+do not go through LaZer's eval path**. (LaZer's own norm-proof equations, which every LaZer
+proof of every codebase uses, including `improved`'s exact l2 bounds, go through this path; that
+is a LaZer issue to report, unchanged here: both branches carry it equally.)
+
+**Our own reduction to ring equations (LNP's trick, with independent challenges).** All the
+shuffle's eval constraints of a batch, f_1(s) .. f_E(s) (each "ct(f(s)) = 0 mod p"), are folded
+into K = 4 **full** ring equations, which LaZer proves exactly (`lnp_quad_many` folds full
+equations with uniform challenges in R_Q: error p^{-64} per CRT factor):
+
+- the prover adds K garbage elements g_1..g_K to m: uniform mod p with ct(g_r) = 0;
+- after tA1 and tB are fixed (hz = `abdlop_hashcomm`(H(H0, b, C_{b-1}, C_b), tA1, tB)), the
+  challenges mu_{r,e} in Z_p (one per scalar constraint) are SHAKE128("improved-zq/eval" || hz);
+- the prover publishes h_r = g_r + sum_e mu_{r,e} f_e(s) mod p, with ct(h_r) = 0 (encoded
+  without its constant coefficient: 127 coefficients, 37 bits each);
+- the statement gets the full equations q' (g_r + sum_e mu_{r,e} f_e(s) - h_r) = 0 mod Q, and
+  the toolbox's hash starts from H(hz, h_1..h_K).
+
+The constraints folded: per real slot k and repetition tau,
+ct(m^(tau)_{k+1} + (x'^(tau)_k - rho^(tau)) m^(tau)_k - sum_j Gt^(tau)_j m^(tau)_k w_{k,j}); per
+committed P element e and coefficient t = 1..127, its coefficient t. The second family is one
+term per element, sigma(nu_{r,e}) m_e with nu_{r,e} = (0, mu_{r,e,1}, .., mu_{r,e,127}), since
+ct(sigma(nu) m) = <nu, m>. Soundness of the fold: m and g_r are fixed by tB, s1 by tA1, both
+hashed into hz; if some constraint fails mod p, ct(sum_e mu_{r,e} f_e(s)) is a non-zero linear
+form in the uniform mu_r and must equal -ct(g_r), fixed before: probability 1/p per r, p^{-4} =
+2^-144.7 for the K = 4 rows (times the hash queries of a grinding prover). Zero-knowledge:
+h_r is uniform among elements with ct = 0 whatever the witness (g_r is, and is hidden in tB).
+Cost: K rows of m (and of s2) and 4 x 588 B of h per batch.
+
+**The batch statement (LaZer's toolbox, M = 0 eval equations; all full, times q' mod Q).**
+Witness s1 = (w_0..w_{B-1}, mu_prev, mu_next) as before; m = (P^(tau)_k for tau < 7, k = 0..B;
+g_1..g_4), l = 7 (B + 1) + 4 = 123.
+- the K folded equations above (each: 7 x 16 x 30 quadratic terms m x s1, linear terms on every
+  m element);
+- a padded slot k: m^(tau)_{k+1} - m^(tau)_k = 0 for each tau (and w_k = 0, unproven as before);
+- the boundaries: <a_c, mu_prev> = C_{b-1}^A, <b_c, mu_prev> + sum_tau Y^tau m^(tau)_0 =
+  C_{b-1}^B, and the same for C_b with m^(tau)_B; the boundary commitment now hides the 7
+  scalars P^(tau)_{bB} packed as the coefficients 0..6 of one element (a constant m^(tau)
+  times Y^tau puts it at coefficient tau, and nothing else, because it is constant);
+  C_0 = (0, sum_tau Y^tau), C_nb = (0, sum_tau Pi^(tau) Y^tau);
+- exact l2: ||w_k||_2^2 <= RAND_L2SQ, ||mu||_2^2 <= 17 d, unchanged (LaZer's toolbox).
+Codegen: the same local copy `lazer/codegen/lnp-tbox-codegen.sage` with l = 123 (it only needs
+the sizes; our equations are full ones). Estimate: **356.4 KiB per batch** (MSIS(11, 677),
+MLWE(21, 142), m2 = 163) against 241.4 KiB for `improved`'s statement (l = 17).
+
+**Challenges.** H0 = H(eid, t, n, L_{t-1}, L_t, tA1_1..tA1_nb) as before; (gamma^(tau), rho^(tau))
+for tau < 7 = SHAKE128("improved-zq/mix/challenges" || H0), uniform in Z_p by rejection.
+
+**Soundness.** (a) Per batch: LaZer's knowledge soundness for the full equations and the norms
+(the norms inherit the LaZer eval issue above, as in `improved`), and the fold (p^{-4}): every
+committed P is constant mod p and every per-slot product relation holds mod p. (b) w_b is the
+opening of tA1_b, hashed into H0: c''_i is fixed before gamma, rho. (c) The openings of C_b in
+proofs b and b+1 agree (MSIS(1, 17) as before), so the 7 chains are continuous across batches,
+start at 1 and end at Pi^(tau). (d) For each tau, prod_i (rho - <gamma, c''_i>) = prod_i (rho -
+<gamma, c_i>) in Z_p; the polynomial prod_i (X - <Y, c_i>) - prod_i (X - <Y, c''_i>) in
+Z_p[X, Y_1..Y_2048] (a UFD, irreducible distinct linear factors) is zero iff the multisets
+agree and has degree n; Schwartz-Zippel gives n/p per repetition, (n/p)^7 for the seven
+independent ones: 2^-130.0 at n = 200 000 (p = 2^36.18). Grinding H0 costs q_H (n/p)^7, the
+note's level. [BLM25]'s CRT swap: the compression is Z_p-linear on the coefficient vector,
+not R-linear, so a component swap changes the multiset of coefficient vectors and is caught.
+
+**Zero-knowledge.** The toolbox proof (MLWE(21, 142) hiding of tA, tB), the h_r (uniform with
+ct = 0), C_b (BDLOP over R_p, MLWE(15, 2) as before). The partial products stay hidden.
+
+**Expected size.** Per batch 356.4 KiB (estimate) + 4 x 588 B of h_r; per ballot about
+(356.4 KiB + 2.4 KB) / 16 + 1158 B / 16 = **23.1 KB per ballot per mixer**, against 14.85 KB:
+seven committed scalars per ballot cost seven rows of tB (848 B each) and seven of s2 (z21,
+about 240 B each), where `improved` commits one ring element per ballot for its one repetition
+over F_{p^64}. Expected prove/verify a little slower than `improved` (larger m, the fold's 13 440
+quadratic terms per batch).
