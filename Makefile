@@ -193,7 +193,7 @@ IMP_OBJ  = $(OBJ)/improved-rq.o $(OBJ)/improved-scheme.o $(OBJ)/improved-flood.o
 $(OBJ)/improved-%.o: src/improved/%.cpp $(STAMP) | $(OBJ)
 	$(CPP) $(CFLAGS) -c $< -o $@
 
-$(OBJ)/improved-lnp.o: src/improved/lnp.c include/improved/lnp.h \
+$(OBJ)/improved-lnp.o: src/improved/lnp.c include/improved/lnp.h src/improved/lnp_norms.h \
 		lazer/improved_key.h lazer/improved_ballot.h lazer/improved_dec.h \
 		$(LAZER_LIB) | $(OBJ)
 	$(CC) $(CCFLAGS) -c $< -o $@
@@ -201,7 +201,7 @@ $(OBJ)/improved-lnp.o: src/improved/lnp.c include/improved/lnp.h \
 # The mixing proof drives LaZer's LNP toolbox directly (quadratic relations),
 # with parameters lazer/improved_mix.h from lazer/improved_mix.py by the local
 # copy of the toolbox codegen in lazer/codegen/ (see PLAN-IMPROVED.md).
-$(OBJ)/improved-mixlnp.o: src/improved/mixlnp.c include/improved/mixlnp.h \
+$(OBJ)/improved-mixlnp.o: src/improved/mixlnp.c include/improved/mixlnp.h src/improved/lnp_norms.h \
 		include/improved/lnp.h lazer/improved_mix.h $(LAZER_LIB) | $(OBJ)
 	$(CC) $(CCFLAGS) -c $< -o $@
 

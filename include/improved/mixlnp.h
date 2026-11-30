@@ -91,9 +91,11 @@ int imp_mix_commit(uint8_t *ta1, const int64_t *w, const int64_t *mu_prev,
  * index and the boundary commitments). The caller checks the statement:
  * LaZer's prover does not (on a false one it makes a proof that does not
  * verify). Returns 0 if a norm is exceeded; else 1, the proof and its length
- * in *len (at most imp_mix_proof_max()). With check, the prover verifies its
- * own proof and retries with fresh coins until it does (LaZer's toolbox is
- * complete only with probability 1 - 2^-3), and returns 0 if none does;
+ * in *len (at most imp_mix_proof_max()). With check, the prover checks its
+ * own proof against the verifier's norm bounds, the only part of the verifier
+ * an honest proof can fail, and retries with fresh coins until it passes
+ * (LaZer's toolbox is complete only with probability 1 - 2^-3); returns 0 if
+ * none does;
  * without (the tests' forged proofs), it makes one proof and returns it.
  */
 int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,

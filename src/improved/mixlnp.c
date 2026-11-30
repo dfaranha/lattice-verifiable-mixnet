@@ -21,6 +21,7 @@
 #include "../../lazer/improved_mix.h"
 #include "improved/lnp.h"
 #include "improved/mixlnp.h"
+#include "lnp_norms.h"
 
 #define DD 		IMP_MIX_DEG
 #define BT 		IMP_MIX_BATCH
@@ -515,9 +516,10 @@ int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,
 	/* As in lnp.c's imp_prove: LaZer's toolbox proof is complete only with
 	 * probability 1 - 2^-3 (the codegen's "correctness error" line), and
 	 * lnp_tbox_prove does not report a proof that fails. The prover checks
-	 * its own with the public verifier and draws a fresh masking seed until
-	 * it verifies; the commitments (tA1, published before the challenges,
-	 * and tB) stay as they are. */
+	 * its own with the part of the public verifier that can fail
+	 * (imp_lnp_norms_ok) and draws a fresh masking seed until it passes; the
+	 * commitments (tA1, published before the challenges, and tB) stay as
+	 * they are. */
 	int ok = 0;
 	for (int k = 0; k < IMP_MIX_PROVE_TRIES && !ok; k++) {
 		memcpy(h, hash, 32);
@@ -529,8 +531,14 @@ int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,
 				P_);
 		n1 = enc_ta1(proof, b.tA1);
 		*len = n1 + enc_rest(proof + n1, &b);
+		/* enc_rest left z1 and z3 centred as encoded; z4 is not used. */
 		ok = *len <= imp_mix_proof_max()
-				&& (!check || imp_mix_verify(proof, *len, in, hash));
+				&& (!check || imp_lnp_norms_ok(P_, b.z1, b.z3, b.z4));
+#ifdef IMP_CHECK_NORMS
+		if (check) {
+			imp_lnp_norms_agree(ok, imp_mix_verify(proof, *len, in, hash));
+		}
+#endif
 	}
 	stmt_clear(&st);
 	batch_free(&b);

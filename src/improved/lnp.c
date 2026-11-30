@@ -9,6 +9,7 @@
  * lazer/improved_ballot.h and lazer/improved_dec.h.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,7 @@
 #include "../../lazer/improved_ballot.h"
 #include "../../lazer/improved_dec.h"
 #include "improved/lnp.h"
+#include "lnp_norms.h"
 
 #define D 	IMP_DEG
 
@@ -76,6 +78,72 @@ static void set_statement(polymat_t A, polyvec_t t, const int64_t *a,
 	}
 }
 
+/* The checks of LaZer's verifier that an honest proof can fail. All others
+ * hold for every proof lnp_tbox_prove outputs: the challenge is recovered
+ * since dcompress_make_ghint's hints give HighBits(w + z) - HighBits(w), its
+ * entries are centred below m/2, the norm of the low bits is the bound of
+ * abdlop_prove's own rejection loop, and the zero coefficients of h and the
+ * equations hold by construction. The bounds that are left are those of the
+ * masked openings, which lnp_tbox_prove does not reject on: z1 in
+ * lnp_quad_verify, z3 and z4 in __lnp_tbox_check_z34. After
+ * lnp_tbox_encproof they are centred as encoded, and the Gaussian coder is
+ * lossless, so these are the norms the verifier computes. */
+int imp_lnp_norms_ok(const lnp_tbox_params_struct *params, polyvec_t z1,
+		polyvec_t z3, polyvec_t z4) {
+	abdlop_params_srcptr quad = params->quad_eval->quad_many;
+	polyring_srcptr Rq = quad->ring;
+	const unsigned d = polyring_get_deg(Rq);
+	const unsigned nlimbs = int_get_nlimbs(polyring_get_mod(Rq));
+	INT_T(l2sqr, 2 * nlimbs);
+	INT_T(bnd, 2 * nlimbs);
+	INT_T(linf, nlimbs);
+	INT_T(tmp, 1);
+
+	/* As lnp_quad_verify: 1.55^2 * 2^(2 log2stdev1) * 2 m1 d, with 1.55^2
+	 * scaled by 400. */
+	int_set_i64(tmp, 400);
+	int_set_i64(bnd, 2 * quad->m1 * d * 962);
+	int_lshift(bnd, bnd, 2 * quad->log2stdev1);
+	int_div(bnd, tmp, bnd, tmp);
+	polyvec_l2sqr(l2sqr, z1);
+	if (!int_le(l2sqr, bnd)) {
+		return 0;
+	}
+	if (params->nex > 0) {
+		polyvec_l2sqr(l2sqr, z3);
+		if (int_gt(l2sqr, params->Bz3sqr)) {
+			return 0;
+		}
+	}
+	if (params->nprime > 0) {
+		polyvec_linf(linf, z4);
+		if (int_gt(linf, params->Bz4)) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+#ifdef IMP_CHECK_NORMS
+/* Validation builds: the norm checks and the verifier must agree. */
+unsigned long imp_lnp_norms_checked, imp_lnp_norms_rejected;
+
+void imp_lnp_norms_agree(int norms, int verifier) {
+	imp_lnp_norms_checked++;
+	imp_lnp_norms_rejected += !norms;
+	if (norms != verifier) {
+		fprintf(stderr, "imp_lnp_norms_ok says %d, the verifier %d\n", norms,
+				verifier);
+		abort();
+	}
+}
+
+__attribute__((destructor)) static void imp_lnp_norms_report(void) {
+	fprintf(stderr, "imp_lnp_norms_ok: %lu proofs, %lu rejected, all agreed "
+			"with the verifier\n", imp_lnp_norms_checked, imp_lnp_norms_rejected);
+}
+#endif
+
 /* How many proofs the prover makes before giving up (see imp_prove). */
 #define IMP_PROVE_TRIES 32
 
@@ -100,8 +168,9 @@ int imp_prove(enum imp_rel rel, uint8_t *proof, size_t *len, const int64_t *a,
 	 * outputs a proof that does not verify, which lin_prover_prove_ctx does
 	 * not report (5 of 80 decryption batches in a stress test, and one of a
 	 * 1000-vote election's 64). So the prover checks its own proof and draws
-	 * fresh coins until it verifies, as the protocol's aborts would; the
-	 * check is the public verifier's, so this is ordinary rejection.
+	 * fresh coins until it verifies, as the protocol's aborts would. The
+	 * check is the part of the public verifier that can fail (see
+	 * imp_lnp_norms_ok), so this is ordinary rejection.
 	 * IMP_PROVE_TRIES failures in a row happen with probability 2^-128. */
 	int ok = 0;
 	for (int k = 0; k < IMP_PROVE_TRIES && !ok; k++) {
@@ -110,8 +179,14 @@ int imp_prove(enum imp_rel rel, uint8_t *proof, size_t *len, const int64_t *a,
 		lin_prover_set_statement(P, A, t);
 		lin_prover_set_witness(P, W);
 		lin_prover_prove_ctx(P, proof, len, NULL, ctx, ctxlen);
+		ok = *len <= imp_proof_len(rel) && imp_lnp_norms_ok(
+				P->lnp_state->state->params, P->lnp_state->state->z1,
+				P->lnp_state->state->z3, P->lnp_state->state->z4);
 		lin_prover_clear(P);
-		ok = imp_verify(rel, proof, *len, a, tt, ctx, ctxlen);
+#ifdef IMP_CHECK_NORMS
+		imp_lnp_norms_agree(ok, imp_verify(rel, proof, *len, a, tt, ctx,
+				ctxlen));
+#endif
 	}
 
 	polymat_free(A);
