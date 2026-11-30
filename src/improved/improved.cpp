@@ -689,28 +689,31 @@ static void test(void) {
 		TEST_ASSERT(ok, end);
 	} TEST_END;
 
-	TEST_ONCE("comp(c' - Enc_0(r')) is linear in r' as the statement says") {
-		/* comp(c'_i) - sum_j (G_j w_j + H_j sigma(w_j)) = comp(c_perm(i)),
-		 * and the linear part is comp(Enc_0(r')) */
+	TEST_ONCE("<gamma, c' - Enc_0(r')> is linear in r' as the statement says") {
+		/* <gamma^tau, c'_i> - ct(sum_j Gt^tau_j w_j) = <gamma^tau, c_perm(i)>,
+		 * and the linear part is <gamma^tau, Enc_0(r')>, for every tau */
 		mix_chal_t ch;
-		p128 G[MIX_NW], H[MIX_NW], xo, xi, lin, y, e;
+		std::vector < p128 > Gtv((size_t) MIX_T * MIX_NW);
+		p128 (*Gt)[MIX_NW] = reinterpret_cast < p128 (*)[MIX_NW] > (Gtv.data());
+		uint64_t xo[MIX_T], xi[MIX_T], lin[MIX_T], e[MIX_T];
 		uint8_t H0[32];
 		ct_t z;
 		uint8_t zero[N] = { };
 
 		entropy(H0, sizeof(H0));
 		mix_challenges(ch, H0);
-		mix_gh(G, H, ch, pp, pk);
+		mix_gt(Gt, ch, pp, pk);
 		ok = true;
 		for (int i = 0; i < MSGS; i++) {
 			mix_compress(xo, ch, L[1][i]);
 			mix_compress(xi, ch, L[0][mperm[0][i]]);
-			mix_lin(lin, G, H, mrand[0][i]);
-			p128_sub(y, xo, lin);
-			ok &= p128_equal(y, xi);
+			mix_lin(lin, Gt, mrand[0][i]);
 			encrypt(z, pp, pk, mrand[0][i], zero);
 			mix_compress(e, ch, z);
-			ok &= p128_equal(e, lin);
+			for (int tau = 0; tau < MIX_T; tau++) {
+				ok &= rq_subc(xo[tau], lin[tau]) == xi[tau];
+				ok &= e[tau] == lin[tau];
+			}
 		}
 		TEST_ASSERT(ok, end);
 	} TEST_END;
@@ -830,25 +833,32 @@ static void test(void) {
 		TEST_ASSERT(!found, end);
 		/* the ring-valued check of [ABGS23] passes */
 		TEST_ASSERT(ring_check(inA, cpp), end);
-		/* ours does not: the products over F_{p^64} differ */
+		/* ours does not: the products over Z_p differ in every repetition */
 		{
 			mix_chal_t ch;
 			uint8_t H0[32];
-			p128 Px, Py, x, t;
+			uint64_t Px[MIX_T], Py[MIX_T], x[MIX_T];
+			bool same = false;
 
 			entropy(H0, sizeof(H0));
 			mix_challenges(ch, H0);
-			p128_one(Px);
-			p128_one(Py);
+			for (int tau = 0; tau < MIX_T; tau++) {
+				Px[tau] = Py[tau] = 1;
+			}
 			for (int i = 0; i < NA; i++) {
 				mix_compress(x, ch, inA[i]);
-				p128_sub(t, ch.rho, x);
-				p128_mul(Px, Px, t);
+				for (int tau = 0; tau < MIX_T; tau++) {
+					Px[tau] = (uint64_t) ((u128) Px[tau] * rq_subc(ch.rho[tau], x[tau]) % Q);
+				}
 				mix_compress(x, ch, cpp[i]);
-				p128_sub(t, ch.rho, x);
-				p128_mul(Py, Py, t);
+				for (int tau = 0; tau < MIX_T; tau++) {
+					Py[tau] = (uint64_t) ((u128) Py[tau] * rq_subc(ch.rho[tau], x[tau]) % Q);
+				}
 			}
-			TEST_ASSERT(!p128_equal(Px, Py), end);
+			for (int tau = 0; tau < MIX_T; tau++) {
+				same |= Px[tau] == Py[tau];
+			}
+			TEST_ASSERT(!same, end);
 		}
 		/* and the mixer cannot prove it */
 		TEST_ASSERT(!mix_prove(pf, pp, pk, inA, out, permA, rA, eid, 1), end);
@@ -1221,8 +1231,9 @@ static void test(void) {
 				Lbytes[1].size() / 1000.0 / MSGS);
 		printf("    the note's estimate: 11.11 KB per ballot per mixer for the "
 				"re-encryption proof alone (lin-codegen at DELTA 1.0044, without "
-				"the grand product); here %.2f KB at DELTA 1.0036 with it\n",
-				per / MSGS / 1000.0);
+				"the grand product); here %.2f KB at DELTA 1.0036 with the note's "
+				"argument over Z_p (%d repetitions; branch improved, one repetition "
+				"over F_{p^64}: 14.85 KB)\n", per / MSGS / 1000.0, MIX_T);
 	}
 	{
 		struct rusage ru;

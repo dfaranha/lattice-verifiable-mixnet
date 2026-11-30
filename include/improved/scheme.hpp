@@ -186,7 +186,8 @@ void decrypt(uint8_t m[N], const ct_t & c, const std::array < ntt_pre, K > &sh);
 int vote_of(const uint8_t m[N], int ncand);
 
 /* ---------------------------------------------------------------------- */
-/* Mixing (src/improved/mix.cpp; PLAN-IMPROVED.md, "Stage 3: design")     */
+/* Mixing (src/improved/mix.cpp; PLAN-IMPROVED.md, "Stage 3: design" and   */
+/* "improved-zq: the note's shuffle argument")                            */
 /* ---------------------------------------------------------------------- */
 
 /* The ring of the mixing proof, R_p^(128) = Z_p[Y]/(Y^128 + 1), and the
@@ -196,16 +197,19 @@ static constexpr int MIX_BATCH = 16;
 static constexpr int MIX_NW = 30;		/* r' as elements of degree 128 */
 static constexpr int MIX_LAMC = 17;	/* the boundary commitments' randomness */
 static constexpr int MIX_NC = 2 * (K + 1);	/* a ciphertext, in degree 128 */
+static constexpr int MIX_T = 7;		/* repetitions of the argument over Z_p */
 
 /** An element of R_p^(128), coefficients in [0, q). */
 struct p128 {
 	uint64_t c[MIX_DEG];
 };
 
-/** The challenges of a mixing proof: rho, gamma, delta (with their NTTs). */
+/** The challenges of a mixing proof, per repetition tau: rho^tau in Z_p and
+ * gamma^tau in Z_p^2048 (one coefficient per coefficient of a ciphertext,
+ * as its 16 elements of degree 128). */
 struct mix_chal_t {
-	p128 rho, gamma[MIX_NC], delta[MIX_NC];
-	ntt_pre gh[MIX_NC], dh[MIX_NC];
+	uint64_t rho[MIX_T];
+	p128 gamma[MIX_T][MIX_NC];
 };
 
 /** Prover time by phase, seconds. */
@@ -226,13 +230,14 @@ void split(p128 & a0, p128 & a1, const poly & a);
 
 /** The challenges from the transcript hash H0. */
 void mix_challenges(mix_chal_t & ch, const uint8_t H0[32]);
-/** comp(c) = sum_k gamma_k C_k + delta_k sigma(C_k), C_k the 16 elements of c. */
-void mix_compress(p128 & r, const mix_chal_t & ch, const ct_t & c);
-/** G, H with comp(Enc_0(r')) = sum_j G_j w_j + H_j sigma(w_j). */
-void mix_gh(p128 G[MIX_NW], p128 H[MIX_NW], const mix_chal_t & ch,
-		const params_t & pp, const pubkey_t & pk);
-/** sum_j G_j w_j + H_j sigma(w_j) for the pieces w of r'. */
-void mix_lin(p128 & r, const p128 G[MIX_NW], const p128 H[MIX_NW], const rand_t & rr);
+/** x^tau = <gamma^tau, c> on the coefficient vector of c, for tau < MIX_T. */
+void mix_compress(uint64_t x[MIX_T], const mix_chal_t & ch, const ct_t & c);
+/** Gt^tau_j = sum_k sigma(gamma^tau_k) M_kj (M: Enc_0 over degree 128), so
+ * that <gamma^tau, Enc_0(r')> = ct(sum_j Gt^tau_j w_j), w the pieces of r'. */
+void mix_gt(p128 Gt[MIX_T][MIX_NW], const mix_chal_t & ch, const params_t & pp,
+		const pubkey_t & pk);
+/** ct(sum_j Gt^tau_j w_j) = <gamma^tau, Enc_0(r')>, for tau < MIX_T. */
+void mix_lin(uint64_t r[MIX_T], const p128 Gt[MIX_T][MIX_NW], const rand_t & rr);
 
 /** r = c + Enc_0(r'). */
 void reencrypt(ct_t & r, const params_t & pp, const pubkey_t & pk,

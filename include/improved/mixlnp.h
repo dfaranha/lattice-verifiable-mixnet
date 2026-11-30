@@ -9,28 +9,43 @@
  * Proof ring R = Z_Q[Y]/(Y^128 + 1), Q = p q' (p = IMP_Q, q' = IMP_MIX_QP).
  * The caller (src/improved/mix.cpp) works in R_p = Z_p[Y]/(Y^128 + 1) and
  * passes elements as IMP_MIX_DEG coefficients in [0, p), int64_t; this file
- * lifts every equation, times q', to R. Witness, per batch:
+ * lifts every equation, times q', to R. The argument is the note's shuffle
+ * argument over Z_p (branch improved-zq; PLAN-IMPROVED.md, "improved-zq: the
+ * note's shuffle argument"): IMP_MIX_T repetitions, ciphertexts compressed to
+ * scalars, scalar running products. Witness, per batch:
  *
- *   s1 = (w_0 .. w_{B-1}, mu_prev, mu_next)   w_i: IMP_MIX_NW elements, the
- *        re-encryption randomness of output slot i (zero for a padded slot);
+ *   s1 = (w_0 .. w_{B-1}, mu_prev, mu_next)   w_k: IMP_MIX_NW elements, the
+ *        re-encryption randomness of output slot k (zero for a padded slot);
  *        mu: IMP_MIX_LAMC ternary elements each,
- *   m  = (P_0, P_1, .., P_B)                  P_0 the product before the
- *        batch, P_i after slot i - 1 (indices from 0 below: m[k + 1] is the
- *        product after slot k).
+ *   m  = (P^(tau)_k for tau < T, k = 0..B;    P^(tau)_k the product of
+ *         g_0 .. g_{KEV-1})                   repetition tau before slot k, a
+ *        constant ring element (m[tau (B + 1) + k]); g_r the garbage of the
+ *        fold below, uniform mod p with constant coefficient 0.
  *
- * Statement (every equation mod p, proven times q' mod Q):
+ * The constant-coefficient constraints (ct(f) = 0 mod p), with
+ * ct(sigma(a) b) = <a, b> (coefficient vectors), sigma: Y -> Y^{-1}:
  *
- *   slot k, real:    m[k+1] + a_k m[k] - sum_j G_j m[k] w_{k,j}
- *                                      - sum_j H_j m[k] sigma(w_{k,j}) = 0
- *   slot k, padded:  m[k+1] - m[k] = 0
- *   boundaries:      <ac, mu_prev> = Cprev[0], <bc, mu_prev> + m[0] = Cprev[1],
- *                    <ac, mu_next> = Cnext[0], <bc, mu_next> + m[B] = Cnext[1]
- *   norms:           ||w_k||_2^2 <= IMP_RAND_L2SQ, ||mu||_2^2 <= IMP_MIX_LAMC d
+ *   slot k, real, each tau: ct(m^tau_{k+1} + a^tau_k m^tau_k
+ *                             - sum_j Gt^tau_j m^tau_k w_{k,j}) = 0
+ *   each P element e, t = 1..127: coefficient t of m_e = 0 (m_e constant)
  *
- * with sigma: Y -> Y^{-1}. A proof is tA1, then the rest (tB, h, c, hint,
- * z1, z21, z3), each LaZer-encoded as src/lnp.c does; the tA1 part has the
- * fixed length imp_mix_ta1_bytes() and is computed before the challenges
- * (imp_mix_commit).
+ * are folded into KEV full ring equations with challenges mu_r from
+ * hz = abdlop_hashcomm(hash, tA1, tB) (LNP's reduction, with independent
+ * challenges per row: LaZer's own eval path reuses one challenge vector for
+ * all its rows): q' (g_r + sum_e mu_{r,e} f_e - h_r) = 0, h_r published with
+ * ct(h_r) = 0. The other equations are full ones:
+ *
+ *   slot k, padded, each tau: m^tau_{k+1} - m^tau_k = 0
+ *   boundaries:  <ac, mu_prev> = Cprev[0],
+ *                <bc, mu_prev> + sum_tau Y^tau m^tau_0 = Cprev[1],
+ *                <ac, mu_next> = Cnext[0],
+ *                <bc, mu_next> + sum_tau Y^tau m^tau_B = Cnext[1]
+ *   norms:       ||w_k||_2^2 <= IMP_RAND_L2SQ, ||mu||_2^2 <= IMP_MIX_LAMC d
+ *
+ * A proof is tA1, the h_r (imp_mix_h_bytes(): coefficients 1..127, 37 bits
+ * each), then the rest (tB, h, c, hint, z1, z21, z3), each LaZer-encoded as
+ * src/lnp.c does; the tA1 part has the fixed length imp_mix_ta1_bytes() and
+ * is computed before the challenges (imp_mix_commit).
  *
  * C, so that the C++ code calls it without compiling LaZer's headers.
  */
@@ -53,12 +68,17 @@ extern "C" {
 #define IMP_MIX_NW 		30
 /* Proof-ring elements of a boundary commitment's randomness. */
 #define IMP_MIX_LAMC 	17
+/* Repetitions of the argument over Z_p, and the rows of the fold. */
+#define IMP_MIX_T 		7
+#define IMP_MIX_KEV 	4
+/* Committed running products of a batch: IMP_MIX_T (IMP_MIX_BATCH + 1). */
+#define IMP_MIX_NP 		(IMP_MIX_T * (IMP_MIX_BATCH + 1))
 
 /** A batch statement; all elements IMP_MIX_DEG coefficients in [0, p). */
 typedef struct {
-	const int64_t *G;		/* IMP_MIX_NW elements */
-	const int64_t *H;		/* IMP_MIX_NW elements */
-	const int64_t *a;		/* IMP_MIX_BATCH elements: comp(c'_k) - rho */
+	const int64_t *Gt;		/* IMP_MIX_T IMP_MIX_NW elements, Gt[tau NW + j] */
+	const int64_t *a;		/* IMP_MIX_T IMP_MIX_BATCH scalars in [0, p),
+							 * a[tau B + k] = x'^tau_k - rho^tau */
 	const uint8_t *real;	/* IMP_MIX_BATCH flags: 1 for a real slot, 0 padded */
 	const int64_t *ac, *bc;	/* IMP_MIX_LAMC elements each */
 	const int64_t *Cprev;	/* 2 elements */
@@ -68,8 +88,10 @@ typedef struct {
 /** Load the commitment key (abdlop_keygen from a fixed seed); call once. */
 void imp_mix_setup(void);
 
-/** Bytes of the tA1 part of a proof, and an upper bound on a whole proof. */
+/** Bytes of the tA1 part of a proof, of the h_r part, and an upper bound on
+ * a whole proof. */
 size_t imp_mix_ta1_bytes(void);
+size_t imp_mix_h_bytes(void);
 size_t imp_mix_proof_max(void);
 /** The codegen's estimate of a batch proof's bytes. */
 size_t imp_mix_proof_estimate(void);
@@ -86,7 +108,8 @@ int imp_mix_commit(uint8_t *ta1, const int64_t *w, const int64_t *mu_prev,
 
 /**
  * The proof of a batch, with the same (w, mu_prev, mu_next, s2seed) as
- * imp_mix_commit and m = P (IMP_MIX_BATCH + 1 elements in [0, p)); hash
+ * imp_mix_commit and the running products P (IMP_MIX_NP scalars in [0, p),
+ * P[tau (IMP_MIX_BATCH + 1) + k]); hash
  * binds the batch (the caller's hash of the challenges' transcript, the batch
  * index and the boundary commitments). The caller checks the statement:
  * LaZer's prover does not (on a false one it makes a proof that does not

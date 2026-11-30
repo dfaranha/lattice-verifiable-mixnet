@@ -1,12 +1,15 @@
 /**
  * @file
  *
- * Mixing (include/improved/scheme.hpp, PLAN-IMPROVED.md "Stage 3: design"):
- * re-encryption and one permutation of the whole list, and the proof that
- * the output is a re-encryption-permutation of the input, sound over the
- * field F_{p^64} (one component of R_p^(128) = Z_p[Y]/(Y^128 + 1)), in
- * batches of MIX_BATCH outputs linked by commitments to the running product.
- * The LNP proofs are src/improved/mixlnp.c (LaZer's toolbox).
+ * Mixing (include/improved/scheme.hpp, PLAN-IMPROVED.md "Stage 3: design"
+ * and "improved-zq: the note's shuffle argument"): re-encryption and one
+ * permutation of the whole list, and the proof that the output is a
+ * re-encryption-permutation of the input: the note's shuffle argument over
+ * Z_p, MIX_T = 7 repetitions, each ciphertext compressed to the scalar
+ * <gamma^tau, c> on its coefficient vector, scalar running products, in
+ * batches of MIX_BATCH outputs linked by commitments to the running products
+ * of the 7 repetitions. The LNP proofs are src/improved/mixlnp.c (LaZer's
+ * toolbox).
  *
  * R_p^(128) here: an element is 128 coefficients in [0, p). A product is a
  * product in R_q (degree 256) of the elements a(X^2), b(X^2), which is
@@ -15,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -165,48 +169,58 @@ static void boundary_key(p128 ac[MIX_LAMC], p128 bc[MIX_LAMC]) {
 	memcpy(bc, b, sizeof(b));
 }
 
-void mix_challenges(mix_chal_t & ch, const uint8_t H0[32]) {
-	static const uint8_t label[] = "improved/mix/challenges";
-	const uint8_t *in[] = { label, H0 };
-	const size_t len[] = { sizeof(label) - 1, 32 };
-	void *st = imp_shake128_open(2, in, len);
-	ntt t;
-	poly x;
+/* A uniform element of Z_p from a SHAKE128 stream, 37-bit rejection. */
+static uint64_t zp_from_stream(void *st) {
+	const uint64_t mask = (1ULL << 37) - 1;
+	uint8_t b[5];
 
-	p128_from_stream(ch.rho, st);
-	for (int k = 0; k < NC; k++) {
-		p128_from_stream(ch.gamma[k], st);
-		p128_from_stream(ch.delta[k], st);
-	}
-	imp_shake128_close(st);
-	for (int k = 0; k < NC; k++) {
-		embed(x, ch.gamma[k]);
-		rq_ntt(t, x);
-		rq_pre(ch.gh[k], t);
-		embed(x, ch.delta[k]);
-		rq_ntt(t, x);
-		rq_pre(ch.dh[k], t);
+	for (;;) {
+		imp_shake128_read(st, b, sizeof(b));
+		uint64_t x = (uint64_t) b[0] | (uint64_t) b[1] << 8 | (uint64_t) b[2] << 16
+				| (uint64_t) b[3] << 24 | (uint64_t) b[4] << 32;
+		x &= mask;
+		if (x < Q) {
+			return x;
+		}
 	}
 }
 
-void mix_compress(p128 & r, const mix_chal_t & ch, const ct_t & c) {
-	p128 C[NC], s;
-	ntt acc, t;
-	poly x;
+void mix_challenges(mix_chal_t & ch, const uint8_t H0[32]) {
+	static const uint8_t label[] = "improved-zq/mix/challenges";
+	const uint8_t *in[] = { label, H0 };
+	const size_t len[] = { sizeof(label) - 1, 32 };
+	void *st = imp_shake128_open(2, in, len);
+
+	for (int tau = 0; tau < MIX_T; tau++) {
+		ch.rho[tau] = zp_from_stream(st);
+		for (int k = 0; k < NC; k++) {
+			p128_from_stream(ch.gamma[tau][k], st);
+		}
+	}
+	imp_shake128_close(st);
+}
+
+/* <a, b> on coefficient vectors, mod p. */
+static uint64_t dot(const p128 & a, const p128 & b) {
+	u128 s = 0;
+
+	for (int k = 0; k < MIX_DEG; k++) {
+		s += (u128) a.c[k] * b.c[k];
+	}
+	return (uint64_t) (s % Q);
+}
+
+void mix_compress(uint64_t x[MIX_T], const mix_chal_t & ch, const ct_t & c) {
+	p128 C[NC];
 
 	ct_pieces(C, c);
-	ntt_zero(acc);
-	for (int k = 0; k < NC; k++) {
-		embed(x, C[k]);
-		rq_ntt(t, x);
-		ntt_mul_acc(acc, t, ch.gh[k]);
-		p128_sigma(s, C[k]);
-		embed(x, s);
-		rq_ntt(t, x);
-		ntt_mul_acc(acc, t, ch.dh[k]);
+	for (int tau = 0; tau < MIX_T; tau++) {
+		u128 s = 0;
+		for (int k = 0; k < NC; k++) {
+			s += dot(ch.gamma[tau][k], C[k]);
+		}
+		x[tau] = (uint64_t) (s % Q);
 	}
-	rq_intt(x, acc);
-	extract(r, x);
 }
 
 /* Entry (t, s) of the 2 x 2 matrix over R^(128) of the product by c in R_q:
@@ -225,45 +239,50 @@ static void block(p128 & r, const poly & c, int t, int s) {
 }
 
 /*
- * G_j = sum_k gamma_k M_kj and H_j = sum_k delta_k sigma(M_kj), M the matrix
- * of Enc_0 over R^(128): u = A^T r2 + r1 (rows 0..2K-1), v = <b, r2> + r0
- * (rows 2K, 2K+1); columns r2 (2K), r1 (2K), r0 (2).
+ * G_j = sum_k gs_k M_kj, M the matrix of Enc_0 over R^(128): u = A^T r2 + r1
+ * (rows 0..2K-1), v = <b, r2> + r0 (rows 2K, 2K+1); columns r2 (2K), r1
+ * (2K), r0 (2).
  */
-void mix_gh(p128 G[MIX_NW], p128 H[MIX_NW], const mix_chal_t & ch,
-		const params_t & pp, const pubkey_t & pk) {
-	p128 m, s, t;
+static void lin_map(p128 G[MIX_NW], const p128 gs[MIX_NC], const params_t & pp,
+		const pubkey_t & pk) {
+	p128 m, t;
 
 	for (int e = 0; e < K; e++) {
 		for (int sc = 0; sc < 2; sc++) {
 			int j = 2 * e + sc;
 			p128_zero(G[j]);
-			p128_zero(H[j]);
 			/* u_f = sum_e A[e][f] r2_e: rows (f, t) */
 			for (int f = 0; f < K; f++) {
 				for (int tr = 0; tr < 2; tr++) {
 					block(m, pp.a[e][f], tr, sc);
-					p128_mul(t, ch.gamma[2 * f + tr], m);
+					p128_mul(t, gs[2 * f + tr], m);
 					p128_add(G[j], G[j], t);
-					p128_sigma(s, m);
-					p128_mul(t, ch.delta[2 * f + tr], s);
-					p128_add(H[j], H[j], t);
 				}
 			}
 			/* v = sum_e b_e r2_e: rows (2K + t) */
 			for (int tr = 0; tr < 2; tr++) {
 				block(m, pk.b[e], tr, sc);
-				p128_mul(t, ch.gamma[2 * K + tr], m);
+				p128_mul(t, gs[2 * K + tr], m);
 				p128_add(G[j], G[j], t);
-				p128_sigma(s, m);
-				p128_mul(t, ch.delta[2 * K + tr], s);
-				p128_add(H[j], H[j], t);
 			}
 		}
 	}
 	/* r1 and r0: identity blocks */
 	for (int j = 0; j < 2 * K + 2; j++) {
-		G[2 * K + j] = ch.gamma[j];
-		H[2 * K + j] = ch.delta[j];
+		G[2 * K + j] = gs[j];
+	}
+}
+
+/* <gamma, C> = ct(sigma(gamma) C): Gt^tau_j = sum_k sigma(gamma^tau_k) M_kj. */
+void mix_gt(p128 Gt[MIX_T][MIX_NW], const mix_chal_t & ch, const params_t & pp,
+		const pubkey_t & pk) {
+	p128 gs[MIX_NC];
+
+	for (int tau = 0; tau < MIX_T; tau++) {
+		for (int k = 0; k < NC; k++) {
+			p128_sigma(gs[k], ch.gamma[tau][k]);
+		}
+		lin_map(Gt[tau], gs, pp, pk);
 	}
 }
 
@@ -283,23 +302,30 @@ static void p128_from_i64(p128 & a, const int64_t *x) {
 	}
 }
 
-/* sum_j G_j w_j + H_j sigma(w_j) = comp(Enc_0(r')). */
-void mix_lin(p128 & r, const p128 G[MIX_NW], const p128 H[MIX_NW], const rand_t & rr) {
-	std::vector < int64_t > w((size_t) MIX_NW * MIX_DEG);
-	p128 a, s, t;
+/* ct(a b) for b short: a_0 b_0 - sum_{t >= 1} a_t b_{128 - t}. */
+static int64_t ct_mul(const p128 & a, const int64_t *b) {
+	__int128 s = (__int128) a.c[0] * b[0];
 
-	rand_pieces(w.data(), rr);
-	p128_zero(r);
-	for (int j = 0; j < MIX_NW; j++) {
-		p128_from_i64(a, &w[(size_t) j * MIX_DEG]);
-		p128_mul(t, G[j], a);
-		p128_add(r, r, t);
-		p128_sigma(s, a);
-		p128_mul(t, H[j], s);
-		p128_add(r, r, t);
+	for (int t = 1; t < MIX_DEG; t++) {
+		s -= (__int128) a.c[t] * b[MIX_DEG - t];
 	}
+	int64_t r = (int64_t) (s % (__int128) Q);
+	return r < 0 ? r + (int64_t) Q : r;
 }
 
+/* ct(sum_j Gt^tau_j w_j) = <gamma^tau, Enc_0(r')>. */
+void mix_lin(uint64_t r[MIX_T], const p128 Gt[MIX_T][MIX_NW], const rand_t & rr) {
+	std::vector < int64_t > w((size_t) MIX_NW * MIX_DEG);
+
+	rand_pieces(w.data(), rr);
+	for (int tau = 0; tau < MIX_T; tau++) {
+		uint64_t s = 0;
+		for (int j = 0; j < MIX_NW; j++) {
+			s = rq_addc(s, (uint64_t) ct_mul(Gt[tau][j], &w[(size_t) j * MIX_DEG]));
+		}
+		r[tau] = s;
+	}
+}
 /* ---------------------------------------------------------------------- */
 /* Hashes                                                                 */
 /* ---------------------------------------------------------------------- */
@@ -474,20 +500,26 @@ static void flat(std::vector < int64_t > &out, const p128 *a, int n) {
 
 /* The public parts of a batch statement. */
 struct batch_pub {
-	std::vector < int64_t > G, H, a, ac, bc, Cp, Cn;
+	std::vector < int64_t > Gt, a, ac, bc, Cp, Cn;
 	uint8_t real[MIX_BATCH];
 	imp_mix_stmt st;
 };
 
-static void batch_pub_make(batch_pub & bp, const p128 G[MIX_NW],
-		const p128 H[MIX_NW], const p128 *a, int nreal, const p128 Cprev[2],
-		const p128 Cnext[2]) {
+/* x'^tau - rho^tau for the outputs of batch b (0 for a padded slot). */
+static void batch_pub_make(batch_pub & bp, const p128 Gt[MIX_T][MIX_NW],
+		const std::vector < std::array < uint64_t, MIX_T > > &xo, const mix_chal_t & ch,
+		int b, int nreal, const p128 Cprev[2], const p128 Cnext[2]) {
 	p128 ac[MIX_LAMC], bc[MIX_LAMC];
 
 	boundary_key(ac, bc);
-	flat(bp.G, G, MIX_NW);
-	flat(bp.H, H, MIX_NW);
-	flat(bp.a, a, MIX_BATCH);
+	flat(bp.Gt, &Gt[0][0], MIX_T * MIX_NW);
+	bp.a.assign((size_t) MIX_T * MIX_BATCH, 0);
+	for (int tau = 0; tau < MIX_T; tau++) {
+		for (int k = 0; k < nreal; k++) {
+			bp.a[(size_t) tau * MIX_BATCH + k] =
+					(int64_t) rq_subc(xo[b * MIX_BATCH + k][tau], ch.rho[tau]);
+		}
+	}
 	flat(bp.ac, ac, MIX_LAMC);
 	flat(bp.bc, bc, MIX_LAMC);
 	flat(bp.Cp, Cprev, 2);
@@ -495,8 +527,7 @@ static void batch_pub_make(batch_pub & bp, const p128 G[MIX_NW],
 	for (int k = 0; k < MIX_BATCH; k++) {
 		bp.real[k] = k < nreal;
 	}
-	bp.st.G = bp.G.data();
-	bp.st.H = bp.H.data();
+	bp.st.Gt = bp.Gt.data();
 	bp.st.a = bp.a.data();
 	bp.st.real = bp.real;
 	bp.st.ac = bp.ac.data();
@@ -505,29 +536,52 @@ static void batch_pub_make(batch_pub & bp, const p128 G[MIX_NW],
 	bp.st.Cnext = bp.Cn.data();
 }
 
-/* Pi = prod_j (rho - x_j), and the compressions x' of the outputs. */
-static void public_side(p128 & Pi, std::vector < p128 > &xo, const mix_chal_t & ch,
-		const std::vector < ct_t > &in, const std::vector < ct_t > &out) {
-	p128 x, t;
+static uint64_t mulq(uint64_t a, uint64_t b) {
+	return (uint64_t) ((u128) a * b % Q);
+}
 
-	p128_one(Pi);
+/* Pi^tau = prod_j (rho^tau - x^tau_j), and the compressions x' of the
+ * outputs. */
+static void public_side(uint64_t Pi[MIX_T], std::vector < std::array < uint64_t, MIX_T > > &xo,
+		const mix_chal_t & ch, const std::vector < ct_t > &in,
+		const std::vector < ct_t > &out) {
+	uint64_t x[MIX_T];
+
+	for (int tau = 0; tau < MIX_T; tau++) {
+		Pi[tau] = 1;
+	}
 	for (const ct_t & c : in) {
 		mix_compress(x, ch, c);
-		p128_sub(t, ch.rho, x);
-		p128_mul(Pi, Pi, t);
+		for (int tau = 0; tau < MIX_T; tau++) {
+			Pi[tau] = mulq(Pi[tau], rq_subc(ch.rho[tau], x[tau]));
+		}
 	}
 	xo.resize(out.size());
 	for (size_t i = 0; i < out.size(); i++) {
-		mix_compress(xo[i], ch, out[i]);
+		mix_compress(xo[i].data(), ch, out[i]);
 	}
 }
 
-/* The boundary commitments C_0 = (0, 1) and C_nb = (0, Pi). */
-static void boundary_ends(p128 C0[2], p128 Cn[2], const p128 & Pi) {
+/* The 7 scalars s^tau packed as sum_tau s^tau Y^tau. */
+static void pack(p128 & r, const uint64_t s[MIX_T]) {
+	p128_zero(r);
+	for (int tau = 0; tau < MIX_T; tau++) {
+		r.c[tau] = s[tau];
+	}
+}
+
+/* The boundary commitments C_0 = (0, sum_tau Y^tau) and C_nb = (0,
+ * sum_tau Pi^tau Y^tau). */
+static void boundary_ends(p128 C0[2], p128 Cn[2], const uint64_t Pi[MIX_T]) {
+	uint64_t one[MIX_T];
+
+	for (int tau = 0; tau < MIX_T; tau++) {
+		one[tau] = 1;
+	}
 	p128_zero(C0[0]);
-	p128_one(C0[1]);
+	pack(C0[1], one);
 	p128_zero(Cn[0]);
-	Cn[1] = Pi;
+	pack(Cn[1], Pi);
 }
 
 static size_t list_bytes(size_t n) {
@@ -549,9 +603,12 @@ bool mix_prove(std::vector < uint8_t > &proof, const params_t & pp,
 	std::vector < std::vector < int64_t > > mu(nb + 1, std::vector < int64_t > (MU, 0));
 	std::vector < std::array < uint8_t, 32 > > s2seed(nb);
 	std::vector < int64_t > w(W);
-	std::vector < p128 > xo, P(n + 1);
+	std::vector < std::array < uint64_t, MIX_T > > xo, P(n + 1);
 	mix_chal_t ch;
-	p128 G[MIX_NW], H[MIX_NW], Pi, lin, y, tt, ac[MIX_LAMC], bc[MIX_LAMC];
+	std::vector < p128 > Gtv((size_t) MIX_T * MIX_NW);
+	p128 (*Gt)[MIX_NW] = reinterpret_cast < p128 (*)[MIX_NW] > (Gtv.data());
+	p128 tt, ac[MIX_LAMC], bc[MIX_LAMC];
+	uint64_t Pi[MIX_T], lin[MIX_T];
 	std::vector < std::array < p128, 2 > > C(nb + 1);
 	uint8_t H0[32];
 	double t0;
@@ -606,18 +663,24 @@ bool mix_prove(std::vector < uint8_t > &proof, const params_t & pp,
 	/* 2. the challenges */
 	hash_H0(H0, in, out, ta1, eid, t);
 	mix_challenges(ch, H0);
-	mix_gh(G, H, ch, pp, pk);
-	/* 3. the running products, from the witness */
+	mix_gt(Gt, ch, pp, pk);
+	/* 3. the running products of the 7 repetitions, from the witness:
+	 * P^tau_{i+1} = P^tau_i (rho^tau - y^tau_i), y = x' - <gamma, Enc_0(r')> */
 	public_side(Pi, xo, ch, in, out);
-	p128_one(P[0]);
+	P[0].fill(1);
 	for (int i = 0; i < n; i++) {
-		mix_lin(lin, G, H, r[i]);
-		p128_sub(y, xo[i], lin);
-		p128_sub(tt, ch.rho, y);
-		p128_mul(P[i + 1], P[i], tt);
+		mix_lin(lin, Gt, r[i]);
+		for (int tau = 0; tau < MIX_T; tau++) {
+			uint64_t y = rq_subc(xo[i][tau], lin[tau]);
+			P[i + 1][tau] = mulq(P[i][tau], rq_subc(ch.rho[tau], y));
+		}
 	}
-	if (check && !p128_equal(P[n], Pi)) {
-		return false;
+	if (check) {
+		for (int tau = 0; tau < MIX_T; tau++) {
+			if (P[n][tau] != Pi[tau]) {
+				return false;
+			}
+		}
 	}
 	/* 4. the boundary commitments */
 	boundary_key(ac, bc);
@@ -625,7 +688,7 @@ bool mix_prove(std::vector < uint8_t > &proof, const params_t & pp,
 	for (int b = 1; b < nb; b++) {
 		p128 m;
 		p128_zero(C[b][0]);
-		C[b][1] = P[b * MIX_BATCH];
+		pack(C[b][1], P[b * MIX_BATCH].data());
 		for (int j = 0; j < MIX_LAMC; j++) {
 			p128_from_i64(m, &mu[b][(size_t) j * MIX_DEG]);
 			p128_mul(tt, ac[j], m);
@@ -649,28 +712,25 @@ bool mix_prove(std::vector < uint8_t > &proof, const params_t & pp,
 	std::vector < uint8_t > buf(imp_mix_proof_max());
 	for (int b = 0; b < nb; b++) {
 		const int nreal = std::min(MIX_BATCH, n - b * MIX_BATCH);
-		std::vector < p128 > a(MIX_BATCH), Pb(MIX_BATCH + 1);
-		std::vector < int64_t > Pf;
+		std::vector < int64_t > Pf((size_t) IMP_MIX_NP);
 		batch_pub bp;
 		uint8_t hb[32];
 		size_t len;
 
 		t0 = mix_now();
 		std::fill(w.begin(), w.end(), 0);
-		Pb[0] = P[b * MIX_BATCH];
-		for (int k = 0; k < MIX_BATCH; k++) {
-			int i = b * MIX_BATCH + k;
-			if (k < nreal) {
-				rand_pieces(&w[(size_t) k * MIX_NW * MIX_DEG], r[i]);
-				p128_sub(a[k], xo[i], ch.rho);
-				Pb[k + 1] = P[i + 1];
-			} else {
-				p128_zero(a[k]);
-				Pb[k + 1] = Pb[k];
+		for (int k = 0; k < nreal; k++) {
+			rand_pieces(&w[(size_t) k * MIX_NW * MIX_DEG], r[b * MIX_BATCH + k]);
+		}
+		/* P^tau before each slot of the batch, and after the last; a padded
+		 * slot keeps the product */
+		for (int tau = 0; tau < MIX_T; tau++) {
+			for (int k = 0; k <= MIX_BATCH; k++) {
+				int i = b * MIX_BATCH + std::min(k, nreal);
+				Pf[(size_t) tau * (MIX_BATCH + 1) + k] = (int64_t) P[i][tau];
 			}
 		}
-		flat(Pf, Pb.data(), MIX_BATCH + 1);
-		batch_pub_make(bp, G, H, a.data(), nreal, C[b].data(), C[b + 1].data());
+		batch_pub_make(bp, Gt, xo, ch, b, nreal, C[b].data(), C[b + 1].data());
 		hash_batch(hb, H0, b, nreal, C[b].data(), C[b + 1].data());
 		if (!imp_mix_prove(buf.data(), &len, w.data(), mu[b].data(), mu[b + 1].data(),
 				Pf.data(), s2seed[b].data(), &bp.st, hb, check)) {
@@ -702,9 +762,11 @@ bool mix_verify(const std::vector < uint8_t > &proof, const params_t & pp,
 	std::vector < std::vector < uint8_t > > ta1(nb);
 	std::vector < std::pair < size_t, size_t > > at(nb);
 	const uint8_t *p = proof.data(), *end = proof.data() + proof.size();
-	std::vector < p128 > xo;
+	std::vector < std::array < uint64_t, MIX_T > > xo;
 	mix_chal_t ch;
-	p128 G[MIX_NW], H[MIX_NW], Pi;
+	std::vector < p128 > Gtv((size_t) MIX_T * MIX_NW);
+	p128 (*Gt)[MIX_NW] = reinterpret_cast < p128 (*)[MIX_NW] > (Gtv.data());
+	uint64_t Pi[MIX_T];
 	uint8_t H0[32];
 
 	imp_mix_setup();
@@ -741,23 +803,15 @@ bool mix_verify(const std::vector < uint8_t > &proof, const params_t & pp,
 	}
 	hash_H0(H0, in, out, ta1, eid, t);
 	mix_challenges(ch, H0);
-	mix_gh(G, H, ch, pp, pk);
+	mix_gt(Gt, ch, pp, pk);
 	public_side(Pi, xo, ch, in, out);
 	boundary_ends(C[0].data(), C[nb].data(), Pi);
 	for (int b = 0; b < nb; b++) {
 		const int nreal = std::min(MIX_BATCH, n - b * MIX_BATCH);
-		std::vector < p128 > a(MIX_BATCH);
 		batch_pub bp;
 		uint8_t hb[32];
 
-		for (int k = 0; k < MIX_BATCH; k++) {
-			if (k < nreal) {
-				p128_sub(a[k], xo[b * MIX_BATCH + k], ch.rho);
-			} else {
-				p128_zero(a[k]);
-			}
-		}
-		batch_pub_make(bp, G, H, a.data(), nreal, C[b].data(), C[b + 1].data());
+		batch_pub_make(bp, Gt, xo, ch, b, nreal, C[b].data(), C[b + 1].data());
 		hash_batch(hb, H0, b, nreal, C[b].data(), C[b + 1].data());
 		if (!imp_mix_verify(proof.data() + at[b].first, at[b].second, &bp.st, hb)) {
 			return false;

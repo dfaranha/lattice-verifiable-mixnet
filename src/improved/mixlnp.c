@@ -12,6 +12,12 @@
  * The parameters lazer/improved_mix.h come from lazer/improved_mix.py through
  * the local copy lazer/codegen/lnp-tbox-codegen.sage (modulus pinned to
  * Q = p q', and karuta-voting's fix F1 to the extension rows).
+ *
+ * Branch improved-zq: the statement is the note's shuffle argument over Z_p
+ * (include/improved/mixlnp.h). Its constant-coefficient constraints are
+ * folded here into full ring equations (fold_*), not passed to LaZer's eval
+ * path (lnp_tbox_prove's R2prime/r1prime/r0prime), whose lambda/2 checks all
+ * use one challenge vector (PLAN-IMPROVED.md, "improved-zq").
  */
 
 #include <stdlib.h>
@@ -26,12 +32,22 @@
 #define BT 		IMP_MIX_BATCH
 #define NW 		IMP_MIX_NW
 #define LAMC 	IMP_MIX_LAMC
+#define TR 		IMP_MIX_T
+#define KEV 	IMP_MIX_KEV
+#define NP 		IMP_MIX_NP
 /* s1 without LaZer's slack polynomials: w, mu_prev, mu_next. */
 #define M1X 	(BT * NW + 2 * LAMC)
 #define OFF_MUP (BT * NW)
 #define OFF_MUN (BT * NW + LAMC)
-/* Equations: one per slot and two per boundary commitment. */
-#define NEQ 	(BT + 4)
+/* m: the running products, then the garbage of the fold. */
+#define MP(tau, k) 	((tau) * (BT + 1) + (k))
+#define MG(r) 		(NP + (r))
+/* Full equations: the KEV folded rows, four for the boundary commitments,
+ * and at most TR per padded slot. */
+#define NEQ_MAX (KEV + 4 + TR * BT)
+/* The h_r: coefficients 1..DD-1, 37 bits each. */
+#define HBITS 	37
+#define H_BYTES ((KEV * (DD - 1) * HBITS + 7) / 8)
 
 #define P_ 		imp_mix
 #define TBOX 	(imp_mix->tbox)
@@ -51,7 +67,7 @@ void imp_mix_setup(void) {
 		return;
 	}
 	/* the generated parameters are those this file assumes */
-	if (Rq->d != DD || TBOX->m1 - P_->Z != M1X || TBOX->l != BT + 1
+	if (Rq->d != DD || TBOX->m1 - P_->Z != M1X || TBOX->l != NP + KEV
 			|| P_->Z != BT + 2 || P_->nbin != 0 || P_->nprime != 0) {
 		abort();
 	}
@@ -86,13 +102,17 @@ size_t imp_mix_ta1_bytes(void) {
 	return ta1_len;
 }
 
+size_t imp_mix_h_bytes(void) {
+	return H_BYTES;
+}
+
 size_t imp_mix_proof_estimate(void) {
 	return P_->prooflen;
 }
 
 size_t imp_mix_proof_max(void) {
 	/* the codegen's estimate, with room: the Gaussian parts vary */
-	return imp_mix_ta1_bytes() + 2 * P_->prooflen + 4096;
+	return imp_mix_ta1_bytes() + H_BYTES + 2 * P_->prooflen + 4096;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -182,13 +202,15 @@ static unsigned es_off(unsigned i) {
 }
 
 /* The witness: s1 (with the binary expansion of each B_i^2 - ||v_i||^2 in
- * LaZer's slack polynomials), m = P (or 0), s2 from s2seed. 0 if a norm is
- * over its bound. */
+ * LaZer's slack polynomials), m = (P as constants, g) (or 0), s2 from
+ * s2seed. 0 if a norm is over its bound. */
 static int batch_witness(batch_t *b, const int64_t *w, const int64_t *mu_prev,
-		const int64_t *mu_next, const int64_t *P, const uint8_t s2seed[32]) {
+		const int64_t *mu_next, const int64_t *P, const int64_t *g,
+		const uint8_t s2seed[32]) {
 	polyring_srcptr Rq = TBOX->ring;
 	INT_T(lo, Rq->q->nlimbs);
 	INT_T(hi, Rq->q->nlimbs);
+	int64_t c[DD];
 	int ok = 1;
 
 	polyvec_set_zero(b->s1);
@@ -201,8 +223,13 @@ static int batch_witness(batch_t *b, const int64_t *w, const int64_t *mu_prev,
 		set_poly(polyvec_get_elem(b->s1, OFF_MUN + e), mu_next + (size_t) e * DD);
 	}
 	if (P != NULL) {
-		for (unsigned e = 0; e < BT + 1; e++) {
-			set_poly(polyvec_get_elem(b->m, e), P + (size_t) e * DD);
+		memset(c, 0, sizeof(c));
+		for (unsigned e = 0; e < NP; e++) {
+			c[0] = P[e];
+			set_poly(polyvec_get_elem(b->m, e), c);
+		}
+		for (unsigned r = 0; r < KEV; r++) {
+			set_poly(polyvec_get_elem(b->m, MG(r)), g + (size_t) r * DD);
 		}
 	}
 	for (unsigned z = 0; z < P_->Z; z++) {
@@ -227,16 +254,228 @@ static int batch_witness(batch_t *b, const int64_t *w, const int64_t *mu_prev,
 }
 
 /*----------------------------------------------------------------------------*/
+/* The fold: constant-coefficient constraints into KEV full equations          */
+/*----------------------------------------------------------------------------*/
+
+/* Arithmetic mod p on [0, p). */
+static int64_t modp(__int128 x) {
+	int64_t r = (int64_t) (x % IMP_Q);
+	return r < 0 ? r + IMP_Q : r;
+}
+
+static int64_t mulp(int64_t a, int64_t b) {
+	return modp((__int128) a * b);
+}
+
+/* Uniform elements of Z_p from a SHAKE128 stream, 37-bit rejection. */
+typedef struct {
+	void *st;
+	uint8_t buf[5 * 64];
+	size_t at;
+} zp_stream;
+
+static void zp_open(zp_stream *z, const char *label, const uint8_t h[32]) {
+	const uint8_t *in[] = { (const uint8_t *) label, h };
+	const size_t len[] = { strlen(label), 32 };
+
+	z->st = imp_shake128_open(2, in, len);
+	z->at = sizeof(z->buf);
+}
+
+static int64_t zp_next(zp_stream *z) {
+	for (;;) {
+		uint64_t x = 0;
+
+		if (z->at + 5 > sizeof(z->buf)) {
+			imp_shake128_read(z->st, z->buf, sizeof(z->buf));
+			z->at = 0;
+		}
+		for (int i = 0; i < 5; i++) {
+			x |= (uint64_t) z->buf[z->at + i] << (8 * i);
+		}
+		z->at += 5;
+		x &= (1ULL << 37) - 1;
+		if (x < (uint64_t) IMP_Q) {
+			return (int64_t) x;
+		}
+	}
+}
+
+static void zp_close(zp_stream *z) {
+	imp_shake128_close(z->st);
+}
+
+/* The fold's challenges from hz: for row r, mu[r][tau B + k] for the slot
+ * constraints and nu[r][e DD + t] (t >= 1; t = 0 is 0) for the coefficients
+ * of the P elements. */
+typedef struct {
+	int64_t mu[KEV][TR * BT];
+	int64_t nu[KEV][NP * DD];
+} fold_t;
+
+static void fold_challenges(fold_t *f, const uint8_t hz[32]) {
+	zp_stream z;
+
+	zp_open(&z, "improved-zq/mix/fold", hz);
+	for (unsigned r = 0; r < KEV; r++) {
+		for (unsigned i = 0; i < TR * BT; i++) {
+			f->mu[r][i] = zp_next(&z);
+		}
+		for (unsigned e = 0; e < NP; e++) {
+			f->nu[r][e * DD] = 0;
+			for (unsigned t = 1; t < DD; t++) {
+				f->nu[r][e * DD + t] = zp_next(&z);
+			}
+		}
+	}
+	zp_close(&z);
+}
+
+/* The coefficient (an element of R_p, [0, p)) of m_e in the folded row r:
+ * the scalar part from the slot constraints, plus sigma(nu_{r,e}). */
+static void fold_coef(int64_t c[DD], const fold_t *f, unsigned r, unsigned tau,
+		unsigned k, const imp_mix_stmt *in) {
+	const int64_t *nu = f->nu[r] + (size_t) MP(tau, k) * DD;
+	__int128 s = 0;
+
+	/* m^tau_k is "P after slot k - 1" there, "P before slot k" here */
+	if (k >= 1 && in->real[k - 1]) {
+		s += f->mu[r][tau * BT + k - 1];
+	}
+	if (k < BT && in->real[k]) {
+		s += (__int128) f->mu[r][tau * BT + k] * in->a[tau * BT + k];
+	}
+	c[0] = modp(s);
+	/* sigma(nu)_t = -nu_{DD - t} */
+	for (unsigned t = 1; t < DD; t++) {
+		c[t] = nu[DD - t] == 0 ? 0 : IMP_Q - nu[DD - t];
+	}
+}
+
+/* The prover's h_r = g_r + sum_e mu_{r,e} f_e(s) mod p, from the witness:
+ * w (BT NW elements, centred), P (NP scalars), g (KEV elements). */
+static void fold_h(int64_t h[KEV][DD], const fold_t *f, const imp_mix_stmt *in,
+		const int64_t *w, const int64_t *P, const int64_t *g) {
+	int64_t L[DD], c[DD];
+
+	for (unsigned r = 0; r < KEV; r++) {
+		for (unsigned t = 0; t < DD; t++) {
+			h[r][t] = g[(size_t) r * DD + t];
+		}
+	}
+	/* the linear part: sum_e coef_{r,e} m_e, m_e = P_e a constant */
+	for (unsigned tau = 0; tau < TR; tau++) {
+		for (unsigned k = 0; k <= BT; k++) {
+			const int64_t Pe = P[MP(tau, k)];
+			for (unsigned r = 0; r < KEV; r++) {
+				fold_coef(c, f, r, tau, k, in);
+				for (unsigned t = 0; t < DD; t++) {
+					h[r][t] = modp((__int128) h[r][t] + (__int128) c[t] * Pe);
+				}
+			}
+		}
+	}
+	/* the quadratic part: -mu_{r,tau,k} P^tau_k L^tau_k, L^tau_k =
+	 * sum_j Gt^tau_j w_{k,j} (negacyclic, schoolbook: w is short) */
+	for (unsigned k = 0; k < BT; k++) {
+		if (!in->real[k]) {
+			continue;
+		}
+		for (unsigned tau = 0; tau < TR; tau++) {
+			__int128 acc[DD];
+
+			memset(acc, 0, sizeof(acc));
+			for (unsigned j = 0; j < NW; j++) {
+				const int64_t *G = in->Gt + (size_t) (tau * NW + j) * DD;
+				const int64_t *x = w + (size_t) (k * NW + j) * DD;
+				for (unsigned u = 0; u < DD; u++) {
+					if (x[u] == 0) {
+						continue;
+					}
+					for (unsigned v = 0; v < DD; v++) {
+						const __int128 pr = (__int128) G[v] * x[u];
+						if (u + v < DD) {
+							acc[u + v] += pr;
+						} else {
+							acc[u + v - DD] -= pr;
+						}
+					}
+				}
+			}
+			for (unsigned t = 0; t < DD; t++) {
+				L[t] = modp(acc[t]);
+			}
+			for (unsigned r = 0; r < KEV; r++) {
+				const int64_t s = mulp(f->mu[r][tau * BT + k], P[MP(tau, k)]);
+				for (unsigned t = 0; t < DD; t++) {
+					h[r][t] = modp((__int128) h[r][t] - (__int128) s * L[t]);
+				}
+			}
+		}
+	}
+}
+
+/* h_r without their constant coefficients, HBITS bits each. */
+static void enc_h(uint8_t out[H_BYTES], const int64_t h[KEV][DD]) {
+	size_t bit = 0;
+
+	memset(out, 0, H_BYTES);
+	for (unsigned r = 0; r < KEV; r++) {
+		for (unsigned t = 1; t < DD; t++) {
+			for (unsigned i = 0; i < HBITS; i++, bit++) {
+				out[bit / 8] |= (uint8_t) (((h[r][t] >> i) & 1) << (bit % 8));
+			}
+		}
+	}
+}
+
+/* The inverse; 0 for a coefficient >= p or a non-zero padding bit. */
+static int dec_h(int64_t h[KEV][DD], const uint8_t in[H_BYTES]) {
+	size_t bit = 0;
+
+	for (unsigned r = 0; r < KEV; r++) {
+		h[r][0] = 0;
+		for (unsigned t = 1; t < DD; t++) {
+			int64_t x = 0;
+			for (unsigned i = 0; i < HBITS; i++, bit++) {
+				x |= (int64_t) ((in[bit / 8] >> (bit % 8)) & 1) << i;
+			}
+			if (x >= IMP_Q) {
+				return 0;
+			}
+			h[r][t] = x;
+		}
+	}
+	for (; bit < 8 * (size_t) H_BYTES; bit++) {
+		if ((in[bit / 8] >> (bit % 8)) & 1) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* The hash the toolbox starts from: H(hz, h). */
+static void hash_h(uint8_t out[32], const uint8_t hz[32], const uint8_t hb[H_BYTES]) {
+	static const char label[] = "improved-zq/mix/h";
+	const uint8_t *in[] = { (const uint8_t *) label, hz, hb };
+	const size_t len[] = { sizeof(label) - 1, 32, H_BYTES };
+
+	imp_shake128(out, 32, 3, in, len);
+}
+
+/*----------------------------------------------------------------------------*/
 /* The statement                                                              */
 /*----------------------------------------------------------------------------*/
 
 typedef struct {
-	spolymat_t R2v[NEQ];
-	spolymat_ptr R2[NEQ];
-	spolyvec_t r1v[NEQ];
-	spolyvec_ptr r1[NEQ];
-	poly_t r0v[NEQ];
-	poly_ptr r0[NEQ];
+	unsigned neq;
+	spolymat_t R2v[NEQ_MAX];
+	spolymat_ptr R2[NEQ_MAX];
+	unsigned R2cap[NEQ_MAX];
+	spolyvec_t r1v[NEQ_MAX];
+	spolyvec_ptr r1[NEQ_MAX];
+	poly_t r0v[NEQ_MAX];
+	poly_ptr r0[NEQ_MAX];
 	/* Es[i] is a view into one band matrix (NW rows, 2 M1X columns, the
 	 * identity at columns M1X .. M1X + NW - 1): LaZer takes each norm's
 	 * selection as a dense n_i x m1 matrix, and B of them would take 1 GB */
@@ -257,74 +496,127 @@ static unsigned pos_m(unsigned e) {
 	return 2 * (TBOX->m1 + e);
 }
 
-static void stmt_build(stmt_t *st, const imp_mix_stmt *in) {
+static unsigned stmt_n(void) {
+	return 2 * (TBOX->m1 + P_->quad_eval->quad_many->l);
+}
+
+/* A new equation with room for nq quadratic terms (0: none). */
+static unsigned stmt_new(stmt_t *st, unsigned nq) {
 	polyring_srcptr Rq = TBOX->ring;
-	const unsigned n = 2 * (TBOX->m1 + P_->quad_eval->quad_many->l);
-	int64_t one[DD];
+	const unsigned n = stmt_n(), e = st->neq++;
+
+	if (e >= NEQ_MAX) {
+		abort();
+	}
+	st->R2[e] = NULL;
+	st->R2cap[e] = nq;
+	if (nq > 0) {
+		spolymat_alloc(st->R2v[e], Rq, n, n, nq);
+		spolymat_set_empty(st->R2v[e]);
+		st->R2[e] = st->R2v[e];
+	}
+	spolyvec_alloc(st->r1v[e], Rq, n, n);
+	spolyvec_set_empty(st->r1v[e]);
+	st->r1[e] = st->r1v[e];
+	poly_alloc(st->r0v[e], Rq);
+	poly_set_zero(st->r0v[e]);
+	st->r0[e] = st->r0v[e];
+	return e;
+}
+
+static void stmt_sort(stmt_t *st, unsigned e) {
+	if (st->R2[e] != NULL) {
+		st->R2[e]->sorted = 0;
+		spolymat_sort(st->R2[e]);
+	}
+	st->r1[e]->sorted = 0;
+	spolyvec_sort(st->r1[e]);
+}
+
+/* The statement of a batch, with the fold's challenges f and (verifier) the
+ * published h, or h = NULL (prover: r0 is not needed). */
+static void stmt_build(stmt_t *st, const imp_mix_stmt *in, const fold_t *f,
+		const int64_t h[KEV][DD]) {
+	polyring_srcptr Rq = TBOX->ring;
+	unsigned nreal = 0;
+	int64_t one[DD], c[DD];
 
 	memset(one, 0, sizeof(one));
 	one[0] = 1;
-	for (unsigned e = 0; e < NEQ; e++) {
-		st->R2[e] = NULL;
-		spolyvec_alloc(st->r1v[e], Rq, n, n);
-		st->r1[e] = st->r1v[e];
-		poly_alloc(st->r0v[e], Rq);
-		st->r0[e] = st->r0v[e];
-		poly_set_zero(st->r0v[e]);
-	}
-	/* the slots */
+	st->neq = 0;
 	for (unsigned k = 0; k < BT; k++) {
-		spolyvec_ptr r1 = st->r1[k];
-
-		spolyvec_set_empty(r1);
-		if (in->real[k]) {
-			spolymat_ptr R2 = st->R2v[k];
-
-			spolymat_alloc(R2, Rq, n, n, 2 * NW);
-			spolymat_set_empty(R2);
-			for (unsigned j = 0; j < NW; j++) {
-				unsigned e = k * NW + j;
-				/* -q' G_j m[k] w_{k,j}, -q' H_j m[k] sigma(w_{k,j}) */
-				set_scaled_neg(spolymat_insert_elem(R2, pos_s1(e), pos_m(k)),
-						in->G + (size_t) j * DD);
-				set_scaled_neg(spolymat_insert_elem(R2, pos_s1(e) + 1, pos_m(k)),
-						in->H + (size_t) j * DD);
-			}
-			R2->sorted = 0;
-			spolymat_sort(R2);
-			st->R2[k] = R2;
-			/* q' a_k m[k] + q' m[k+1] */
-			set_scaled(spolyvec_insert_elem(r1, pos_m(k)), in->a + (size_t) k * DD);
-			set_scaled(spolyvec_insert_elem(r1, pos_m(k + 1)), one);
-		} else {
-			/* q' (m[k+1] - m[k]) */
-			set_scaled_neg(spolyvec_insert_elem(r1, pos_m(k)), one);
-			set_scaled(spolyvec_insert_elem(r1, pos_m(k + 1)), one);
-		}
-		r1->sorted = 0;
-		spolyvec_sort(r1);
+		nreal += in->real[k] != 0;
 	}
-	/* the boundary commitments: <ac, mu> = C[0], <bc, mu> + P = C[1] */
+	/* the folded rows: q' (g_r + sum_e coef_{r,e} m_e
+	 * - sum_{tau, k real, j} mu_{r,tau,k} Gt^tau_j m^tau_k w_{k,j} - h_r) */
+	for (unsigned r = 0; r < KEV; r++) {
+		const unsigned e = stmt_new(st, TR * nreal * NW);
+		spolymat_ptr R2 = st->R2[e];
+		spolyvec_ptr r1 = st->r1[e];
+
+		for (unsigned k = 0; k < BT; k++) {
+			if (!in->real[k]) {
+				continue;
+			}
+			for (unsigned tau = 0; tau < TR; tau++) {
+				const int64_t mu = f->mu[r][tau * BT + k];
+				for (unsigned j = 0; j < NW; j++) {
+					const int64_t *G = in->Gt + (size_t) (tau * NW + j) * DD;
+					for (unsigned t = 0; t < DD; t++) {
+						c[t] = mulp(mu, G[t]);
+					}
+					set_scaled_neg(spolymat_insert_elem(R2, pos_s1(k * NW + j),
+							pos_m(MP(tau, k))), c);
+				}
+			}
+		}
+		for (unsigned tau = 0; tau < TR; tau++) {
+			for (unsigned k = 0; k <= BT; k++) {
+				fold_coef(c, f, r, tau, k, in);
+				set_scaled(spolyvec_insert_elem(r1, pos_m(MP(tau, k))), c);
+			}
+		}
+		set_scaled(spolyvec_insert_elem(r1, pos_m(MG(r))), one);
+		if (h != NULL) {
+			set_scaled_neg(st->r0[e], h[r]);
+		}
+		stmt_sort(st, e);
+	}
+	/* padded slots: q' (m^tau_{k+1} - m^tau_k) */
+	for (unsigned k = 0; k < BT; k++) {
+		if (in->real[k]) {
+			continue;
+		}
+		for (unsigned tau = 0; tau < TR; tau++) {
+			const unsigned e = stmt_new(st, 0);
+			set_scaled_neg(spolyvec_insert_elem(st->r1[e], pos_m(MP(tau, k))), one);
+			set_scaled(spolyvec_insert_elem(st->r1[e], pos_m(MP(tau, k + 1))), one);
+			stmt_sort(st, e);
+		}
+	}
+	/* the boundary commitments: <ac, mu> = C[0],
+	 * <bc, mu> + sum_tau Y^tau m^tau = C[1] */
 	for (unsigned side = 0; side < 2; side++) {
 		const unsigned off = side == 0 ? OFF_MUP : OFF_MUN;
 		const unsigned pm = side == 0 ? 0 : BT;
 		const int64_t *C = side == 0 ? in->Cprev : in->Cnext;
-		spolyvec_ptr ra = st->r1[BT + 2 * side];
-		spolyvec_ptr rb = st->r1[BT + 2 * side + 1];
+		const unsigned ea = stmt_new(st, 0), eb = stmt_new(st, 0);
 
-		spolyvec_set_empty(ra);
-		spolyvec_set_empty(rb);
 		for (unsigned j = 0; j < LAMC; j++) {
-			set_scaled(spolyvec_insert_elem(ra, pos_s1(off + j)), in->ac + (size_t) j * DD);
-			set_scaled(spolyvec_insert_elem(rb, pos_s1(off + j)), in->bc + (size_t) j * DD);
+			set_scaled(spolyvec_insert_elem(st->r1[ea], pos_s1(off + j)),
+					in->ac + (size_t) j * DD);
+			set_scaled(spolyvec_insert_elem(st->r1[eb], pos_s1(off + j)),
+					in->bc + (size_t) j * DD);
 		}
-		set_scaled(spolyvec_insert_elem(rb, pos_m(pm)), one);
-		ra->sorted = 0;
-		rb->sorted = 0;
-		spolyvec_sort(ra);
-		spolyvec_sort(rb);
-		set_scaled_neg(st->r0[BT + 2 * side], C);
-		set_scaled_neg(st->r0[BT + 2 * side + 1], C + DD);
+		for (unsigned tau = 0; tau < TR; tau++) {
+			memset(c, 0, sizeof(c));
+			c[tau] = 1;
+			set_scaled(spolyvec_insert_elem(st->r1[eb], pos_m(MP(tau, pm))), c);
+		}
+		stmt_sort(st, ea);
+		stmt_sort(st, eb);
+		set_scaled_neg(st->r0[ea], C);
+		set_scaled_neg(st->r0[eb], C + DD);
 	}
 	/* the exact norms: Es[i] selects (es_off(i), n[i]) of s1; its entry
 	 * (r, c) is band (r, M1X - es_off(i) + c), 1 iff c = es_off(i) + r */
@@ -343,9 +635,9 @@ static void stmt_build(stmt_t *st, const imp_mix_stmt *in) {
 }
 
 static void stmt_clear(stmt_t *st) {
-	const unsigned n = 2 * (TBOX->m1 + P_->quad_eval->quad_many->l);
+	const unsigned n = stmt_n();
 
-	for (unsigned e = 0; e < NEQ; e++) {
+	for (unsigned e = 0; e < st->neq; e++) {
 		/* LaZer's prover and verifier set the dimensions and the capacity
 		 * (nelems_max) of the input equations to those of their own,
 		 * larger, accumulators, without growing them; the free must see the
@@ -353,7 +645,7 @@ static void stmt_clear(stmt_t *st) {
 		if (st->R2[e] != NULL) {
 			st->R2[e]->nrows = n;
 			st->R2[e]->ncols = n;
-			st->R2[e]->nelems_max = 2 * NW;
+			st->R2[e]->nelems_max = st->R2cap[e];
 			spolymat_free(st->R2[e]);
 		}
 		st->r1v[e]->nelems_max = n;
@@ -362,7 +654,6 @@ static void stmt_clear(stmt_t *st) {
 	}
 	polymat_free(st->band);
 }
-
 /*----------------------------------------------------------------------------*/
 /* Encoding, as src/lnp.c's _lnp_tbox_encproof (without z4: no approximate   */
 /* infinity-norm proof), with tA1 in a part of its own, first                 */
@@ -485,7 +776,7 @@ int imp_mix_commit(uint8_t *ta1, const int64_t *w, const int64_t *mu_prev,
 	int ok;
 
 	batch_alloc(&b);
-	ok = batch_witness(&b, w, mu_prev, mu_next, NULL, s2seed);
+	ok = batch_witness(&b, w, mu_prev, mu_next, NULL, NULL, s2seed);
 	if (ok) {
 		abdlop_commit(b.tA1, b.tA2, b.tB, b.s1, b.m, b.s2, A1, A2prime,
 				Bprime, TBOX);
@@ -501,38 +792,70 @@ int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,
 		int check) {
 	batch_t b;
 	stmt_t st;
-	uint8_t h[32], seed[32];
+	fold_t *f = malloc(sizeof(fold_t));
+	int64_t (*hh)[DD] = malloc(sizeof(int64_t[KEV][DD]));
+	int64_t *g = malloc(sizeof(int64_t) * KEV * DD);
+	uint8_t hz[32], h0[32], h[32], seed[32], hb[H_BYTES];
 	size_t n1;
+	int ok = 0;
 
+	if (f == NULL || hh == NULL || g == NULL) {
+		abort();
+	}
+	/* the fold's garbage: uniform mod p, constant coefficient 0 */
+	{
+		zp_stream z;
+
+		bytes_urandom(seed, sizeof(seed));
+		zp_open(&z, "improved-zq/mix/garbage", seed);
+		for (unsigned r = 0; r < KEV; r++) {
+			g[(size_t) r * DD] = 0;
+			for (unsigned t = 1; t < DD; t++) {
+				g[(size_t) r * DD + t] = zp_next(&z);
+			}
+		}
+		zp_close(&z);
+	}
 	batch_alloc(&b);
-	if (!batch_witness(&b, w, mu_prev, mu_next, P, s2seed)) {
-		batch_free(&b);
-		return 0;
+	if (!batch_witness(&b, w, mu_prev, mu_next, P, g, s2seed)) {
+		goto done;
 	}
 	abdlop_commit(b.tA1, b.tA2, b.tB, b.s1, b.m, b.s2, A1, A2prime, Bprime,
 			TBOX);
-	stmt_build(&st, in);
+	/* the fold: challenges after tA1 and tB, then h_r, hashed before the
+	 * toolbox's own challenges */
+	memcpy(hz, hash, 32);
+	abdlop_hashcomm(hz, b.tA1, b.tB, TBOX);
+	fold_challenges(f, hz);
+	fold_h(hh, f, in, w, P, g);
+	enc_h(hb, (const int64_t (*)[DD]) hh);
+	hash_h(h0, hz, hb);
+	stmt_build(&st, in, f, NULL);
 	/* As in lnp.c's imp_prove: LaZer's toolbox proof is complete only with
 	 * probability 1 - 2^-3 (the codegen's "correctness error" line), and
 	 * lnp_tbox_prove does not report a proof that fails. The prover checks
 	 * its own with the public verifier and draws a fresh masking seed until
 	 * it verifies; the commitments (tA1, published before the challenges,
-	 * and tB) stay as they are. */
-	int ok = 0;
+	 * and tB) and the h_r stay as they are. */
 	for (int k = 0; k < IMP_MIX_PROVE_TRIES && !ok; k++) {
-		memcpy(h, hash, 32);
-		abdlop_hashcomm(h, b.tA1, b.tB, TBOX);
+		memcpy(h, h0, 32);
 		bytes_urandom(seed, sizeof(seed));
 		lnp_tbox_prove(h, b.tB, b.h, b.c, b.z1, b.z21, b.hint, b.z3, b.z4, b.s1,
-				b.m, b.s2, b.tA2, A1, A2prime, Bprime, st.R2, st.r1, NEQ, NULL, NULL,
-				NULL, 0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL, NULL, seed,
-				P_);
+				b.m, b.s2, b.tA2, A1, A2prime, Bprime, st.R2, st.r1, st.neq, NULL,
+				NULL, NULL, 0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL, NULL,
+				seed, P_);
 		n1 = enc_ta1(proof, b.tA1);
-		*len = n1 + enc_rest(proof + n1, &b);
+		memcpy(proof + n1, hb, H_BYTES);
+		*len = n1 + H_BYTES + enc_rest(proof + n1 + H_BYTES, &b);
 		ok = *len <= imp_mix_proof_max()
 				&& (!check || imp_mix_verify(proof, *len, in, hash));
 	}
 	stmt_clear(&st);
+  done:
+	memset(g, 0, sizeof(int64_t) * KEV * DD);
+	free(g);
+	free(hh);
+	free(f);
 	batch_free(&b);
 	return ok;
 }
@@ -540,29 +863,34 @@ int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,
 int imp_mix_verify(const uint8_t *proof, size_t len, const imp_mix_stmt *in,
 		const uint8_t hash[32]) {
 	const size_t n1 = imp_mix_ta1_bytes(), max = imp_mix_proof_max();
-	uint8_t *buf;
+	uint8_t *buf, hb[H_BYTES];
 	batch_t b;
 	stmt_t st;
-	uint8_t h[32];
+	fold_t *f;
+	int64_t (*hh)[DD];
+	uint8_t hz[32], h[32];
 	size_t used = 0;
 	int ok;
 
-	if (len <= n1 || len > max) {
+	if (len <= n1 + H_BYTES || len > max) {
 		return 0;
 	}
 	/* LaZer's decoder does not know the length: give it zeros past the end,
 	 * and then require that it used exactly len bytes */
 	buf = calloc(1, max + 4096);
-	if (buf == NULL) {
+	f = malloc(sizeof(fold_t));
+	hh = malloc(sizeof(int64_t[KEV][DD]));
+	if (buf == NULL || f == NULL || hh == NULL) {
 		abort();
 	}
 	memcpy(buf, proof, len);
+	memcpy(hb, buf + n1, H_BYTES);
 	batch_alloc(&b);
-	ok = dec_ta1(b.tA1, buf) && dec_rest(&b, buf + n1, &used) && n1 + used == len;
+	ok = dec_ta1(b.tA1, buf) && dec_h(hh, hb)
+			&& dec_rest(&b, buf + n1 + H_BYTES, &used) && n1 + H_BYTES + used == len;
 	free(buf);
 	if (!ok) {
-		batch_free(&b);
-		return 0;
+		goto done;
 	}
 	/* reduce, as src/lnp.c's lnp_verifier_verify */
 	polyvec_mod(b.h, b.h);
@@ -575,13 +903,18 @@ int imp_mix_verify(const uint8_t *proof, size_t len, const imp_mix_stmt *in,
 	polyvec_redc(b.z21, b.z21);
 	polyvec_mod(b.z3, b.z3);
 	polyvec_redc(b.z3, b.z3);
-	stmt_build(&st, in);
-	memcpy(h, hash, 32);
-	abdlop_hashcomm(h, b.tA1, b.tB, TBOX);
+	memcpy(hz, hash, 32);
+	abdlop_hashcomm(hz, b.tA1, b.tB, TBOX);
+	fold_challenges(f, hz);
+	stmt_build(&st, in, f, (const int64_t (*)[DD]) hh);
+	hash_h(h, hz, hb);
 	ok = lnp_tbox_verify(h, b.h, b.c, b.z1, b.z21, b.hint, b.z3, b.z4, b.tA1,
-			b.tB, A1, A2prime, Bprime, st.R2, st.r1, st.r0, NEQ, NULL, NULL, NULL,
-			0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL, NULL, P_);
+			b.tB, A1, A2prime, Bprime, st.R2, st.r1, st.r0, st.neq, NULL, NULL,
+			NULL, 0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL, NULL, P_) == 1;
 	stmt_clear(&st);
+  done:
+	free(hh);
+	free(f);
 	batch_free(&b);
-	return ok == 1;
+	return ok;
 }

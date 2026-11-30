@@ -387,3 +387,36 @@ seven committed scalars per ballot cost seven rows of tB (848 B each) and seven 
 about 240 B each), where `improved` commits one ring element per ballot for its one repetition
 over F_{p^64}. Expected prove/verify a little slower than `improved` (larger m, the fold's 13 440
 quadratic terms per batch).
+
+## improved-zq: done (2026-11-30)
+
+Implemented as designed above: `src/improved/mix.cpp` (7 challenge pairs, scalar compressions
+<gamma^(tau), c>, Gt^(tau)_j = sum_k sigma(gamma^(tau)_k) M_kj, scalar running products, boundary
+commitments to the 7 packed products), `src/improved/mixlnp.c` (constant P elements in m, the fold
+into K = 4 full equations with its own challenges and the published h_r, padded slots and
+boundaries as full equations; LaZer's eval path unused, M = 0), `include/improved/mixlnp.h`,
+`lazer/improved_mix.{py,h}` (l = 123; the local codegen unchanged). No change to LaZer.
+
+- Codegen: 356.4 KiB per batch (364 924 B), MSIS(11, 677, 2^38.97), MLWE(21, 142), m2 = 163,
+  repetition rate 5.3, knowledge error 2^-127.
+- Tests: 42 of 42 at MSGS = 40 and MSGS = 64. The mixing tests run the new argument; the
+  linear-map test checks <gamma^(tau), c'_i> - ct(sum_j Gt^(tau)_j w_j) = <gamma^(tau), c_pi(i)> and
+  = <gamma^(tau), Enc_0(r')> for every tau; the [BLM25] test checks that the Z_p products differ in
+  every repetition (and the forged proof is rejected).
+- Measured (i7-10510U, one core), MSGS = 64 (4 full batches): 355 017 B per batch proof (of which
+  2350 B of h_r), 3474 B of boundary commitments: **22.24 KB per ballot per mixer** (+ 9.26 KB
+  ciphertext), against 14.85 KB on `improved` (+50%). Prove 13.9-22.5 s per batch (0.87-1.41 s
+  per ballot; `improved` 7-8 s, 0.45-0.72 s); verify 5.9-6.4 s per batch (0.37-0.40 s per
+  ballot; `improved` 5.0 s, 0.31-0.33 s). Peak memory 2.29 GB (`improved` 1.83 GB).
+  MSGS = 40 (2.5 batches, the last padded): 26.68 KB per ballot.
+- Where the extra bytes go: 106 more rows of tB and s2 per batch (the 7 (B + 1) constant
+  products and the 4 garbage elements, about 1.09 KB each), 2.35 KB of h_r. The prover time grows
+  with the fold's 4 x 3360 quadratic terms. Halving K with LNP's Y^(d/2) trick (two constraints per
+  garbage element) would save about 0.3 KB per ballot and half of those terms.
+- LaZer finding (not fixed, LaZer unchanged): `__schwartz_zippel_accumulate2` in
+  src/lnp-tbox.c adds one challenge combination to all lambda/2 accumulators, so the eval
+  equations it handles (the caller's R2prime/r1prime/r0prime, and the toolbox's own beta3, beta4,
+  upsilon, binary and l2 equations; the z3/z4 projections use per-accumulator challenges) get
+  about q1^{-2} soundness instead of q1^{-lambda}. It affects every LaZer LNP proof
+  (lin-codegen's prover calls the toolbox), on both branches alike; its consequence for the exact
+  l2 bounds (cheating mod q' with probability 2^-32, mod p with 2^-72 here) is to be assessed.
