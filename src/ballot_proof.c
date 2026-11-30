@@ -33,6 +33,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #include "lazer.h"
 #include "../lazer/ballot.h"
@@ -169,6 +170,55 @@ static void set_polyvec(polyvec_t t, const __int128 *c, unsigned n) {
 	}
 }
 
+/* The statement's matrix A depends only on the public key (a, b) and ncand,
+ * so it is the same for every ballot of an election: LaZer's prover and
+ * verifier states are kept with A set (lin_*_set_statement_A, which lifts and
+ * rescales it), and only t, the witness and the proof change per ballot. */
+typedef struct {
+	int pvalid, vvalid, pncand, vncand;
+	__int128 pa[N], pb[N], va[N], vb[N];
+	lin_prover_state_t P;
+	lin_verifier_state_t V;
+	/* The prover's lifted A as set_statement_A leaves it: a proof leaves the
+	 * state's copy in CRT form, which the next proof's statement hash would
+	 * have to convert back, at about the cost of setting A afresh. */
+	polymat_t Ds;
+} cache_t;
+
+static cache_t *cache;
+
+static cache_t *cache_get(void) {
+	if (cache == NULL) {
+		cache = calloc(1, sizeof(cache_t));
+	}
+	return cache;
+}
+
+/* A alone, for the cache: t is left out. */
+static void set_A(polymat_t A, const __int128 a[], const __int128 b[],
+		int ncand) {
+	static const __int128 zero[N];
+	stmt_t st;
+
+	stmt_init(&st, zero, zero, a, b, ncand);
+	set_polymat(A, &st);
+	stmt_clear(&st);
+}
+
+/* t = -(u, v, 0, 0), as stmt_init has it, without building A. */
+static void set_t(polyvec_t t, const __int128 u[], const __int128 v[]) {
+	__int128 *c = calloc((size_t) ROWS * D, sizeof(__int128));
+
+	for (int k = 0; k < K; k++) {
+		for (int l = 0; l < D; l++) {
+			c[(size_t) k * D + l] = centre(-PIECE(u, k, l));
+			c[(size_t) (K + k) * D + l] = centre(-PIECE(v, k, l));
+		}
+	}
+	set_polyvec(t, c, ROWS);
+	free(c);
+}
+
 /* Whether c = x s + 2 e + m in Z_q[X]/(X^N + 1), s ternary. */
 static int row_holds(const __int128 c[], const __int128 x[], const int64_t s[],
 		const int64_t e[], const int64_t m[]) {
@@ -224,29 +274,11 @@ size_t ballot_proof_len(void) {
 	return lin_params_get_prooflen(PARAMS);
 }
 
-int ballot_prove(uint8_t *proof, size_t *len, const __int128 u[],
-		const __int128 v[], const __int128 a[], const __int128 b[],
-		const int64_t r[], const int64_t e1[], const int64_t e2[],
-		const int64_t m[], int ncand, const uint8_t *ctx, size_t ctxlen) {
-	lin_prover_state_t P;
-	polymat_t A;
-	polyvec_t t, w;
-	stmt_t st;
-	int64_t *wv;
-	INT_T(q, 2);
+/* The witness as LaZer's coefficient vector. */
+static int64_t *witness(const int64_t r[], const int64_t e1[],
+		const int64_t e2[], const int64_t m[], int ncand) {
+	int64_t *wv = calloc((size_t) COLS * D, sizeof(int64_t));
 
-	/* LaZer's prover does not check its statement, and on a false one its
-	 * responses leave the range the encoding is sized for and overrun the
-	 * proof buffer. */
-	if (ncand < 1 || ncand > BALLOT_MAXCAND || !witness_ok(r, e1, e2, m, ncand)
-			|| !row_holds(u, a, r, e1, NULL)
-			|| !row_holds(v, b, r, e2, m)) {
-		return 0;
-	}
-	set_i128(q, modulus());
-	POLYRING_T(Rq, q, D);
-	stmt_init(&st, u, v, a, b, ncand);
-	wv = calloc((size_t) COLS * D, sizeof(int64_t));
 	for (int k = 0; k < K; k++) {
 		for (int l = 0; l < D; l++) {
 			wv[(size_t) k * D + l] = PIECE(r, k, l);
@@ -261,35 +293,75 @@ int ballot_prove(uint8_t *proof, size_t *len, const __int128 u[],
 	for (int j = 0; j < ncand; j++) {				/* m' = Y^(D - ncand) m */
 		wv[COL_M2 * D + D - ncand + j] = PIECE(m, 0, j);
 	}
-	polymat_alloc(A, Rq, ROWS, COLS);
+	return wv;
+}
+
+
+int ballot_prove(uint8_t *proof, size_t *len, const __int128 u[],
+		const __int128 v[], const __int128 a[], const __int128 b[],
+		const int64_t r[], const int64_t e1[], const int64_t e2[],
+		const int64_t m[], int ncand, const uint8_t *ctx, size_t ctxlen) {
+	cache_t *c = cache_get();
+	polyvec_t t, w;
+	int64_t *wv;
+	INT_T(q, 2);
+
+	/* LaZer's prover does not check its statement, and on a false one its
+	 * responses leave the range the encoding is sized for and overrun the
+	 * proof buffer. */
+	if (ncand < 1 || ncand > BALLOT_MAXCAND || !witness_ok(r, e1, e2, m, ncand)
+			|| !row_holds(u, a, r, e1, NULL)
+			|| !row_holds(v, b, r, e2, m)) {
+		return 0;
+	}
+	set_i128(q, modulus());
+	POLYRING_T(Rq, q, D);
+	if (!c->pvalid || c->pncand != ncand || memcmp(c->pa, a, sizeof(c->pa))
+			|| memcmp(c->pb, b, sizeof(c->pb))) {
+		polymat_t A;
+
+		if (c->pvalid) {
+			lin_prover_clear(c->P);
+			polymat_free(c->Ds);
+		}
+		polymat_alloc(A, Rq, ROWS, COLS);
+		set_A(A, a, b, ncand);
+		lin_prover_init(c->P, ppseed, PARAMS);
+		lin_prover_set_statement_A(c->P, A);
+		polymat_free(A);
+		polymat_alloc(c->Ds, polymat_get_ring(c->P->state->Ds),
+				polymat_get_nrows(c->P->state->Ds),
+				polymat_get_ncols(c->P->state->Ds));
+		polymat_set(c->Ds, c->P->state->Ds);
+		memcpy(c->pa, a, sizeof(c->pa));
+		memcpy(c->pb, b, sizeof(c->pb));
+		c->pncand = ncand;
+		c->pvalid = 1;
+	} else {
+		polymat_set(c->P->state->Ds, c->Ds);
+	}
+	wv = witness(r, e1, e2, m, ncand);
 	polyvec_alloc(t, Rq, ROWS);
 	polyvec_alloc(w, Rq, COLS);
-	set_polymat(A, &st);
-	set_polyvec(t, st.t, ROWS);
+	set_t(t, u, v);
 	polyvec_set_coeffvec_i64(w, wv);
 
 	*len = ballot_proof_len();
-	lin_prover_init(P, ppseed, PARAMS);
-	lin_prover_set_statement(P, A, t);
-	lin_prover_set_witness(P, w);
-	lin_prover_prove_ctx(P, proof, len, NULL, ctx, ctxlen);
-	lin_prover_clear(P);
+	lin_prover_set_statement_t(c->P, t);
+	lin_prover_set_witness(c->P, w);
+	lin_prover_prove_ctx(c->P, proof, len, NULL, ctx, ctxlen);
 
-	polymat_free(A);
 	polyvec_free(t);
 	polyvec_free(w);
 	free(wv);
-	stmt_clear(&st);
 	return 1;
 }
 
 int ballot_verify(const uint8_t *proof, size_t len, const __int128 u[],
 		const __int128 v[], const __int128 a[], const __int128 b[], int ncand,
 		const uint8_t *ctx, size_t ctxlen) {
-	lin_verifier_state_t V;
-	polymat_t A;
+	cache_t *c = cache_get();
 	polyvec_t t;
-	stmt_t st;
 	size_t used = len;
 	int ok;
 	INT_T(q, 2);
@@ -301,19 +373,27 @@ int ballot_verify(const uint8_t *proof, size_t len, const __int128 u[],
 	}
 	set_i128(q, modulus());
 	POLYRING_T(Rq, q, D);
-	stmt_init(&st, u, v, a, b, ncand);
-	polymat_alloc(A, Rq, ROWS, COLS);
+	if (!c->vvalid || c->vncand != ncand || memcmp(c->va, a, sizeof(c->va))
+			|| memcmp(c->vb, b, sizeof(c->vb))) {
+		polymat_t A;
+
+		if (c->vvalid) {
+			lin_verifier_clear(c->V);
+		}
+		polymat_alloc(A, Rq, ROWS, COLS);
+		set_A(A, a, b, ncand);
+		lin_verifier_init(c->V, ppseed, PARAMS);
+		lin_verifier_set_statement_A(c->V, A);
+		polymat_free(A);
+		memcpy(c->va, a, sizeof(c->va));
+		memcpy(c->vb, b, sizeof(c->vb));
+		c->vncand = ncand;
+		c->vvalid = 1;
+	}
 	polyvec_alloc(t, Rq, ROWS);
-	set_polymat(A, &st);
-	set_polyvec(t, st.t, ROWS);
-
-	lin_verifier_init(V, ppseed, PARAMS);
-	lin_verifier_set_statement(V, A, t);
-	ok = lin_verifier_verify_ctx(V, proof, &used, ctx, ctxlen) && used == len;
-	lin_verifier_clear(V);
-
-	polymat_free(A);
+	set_t(t, u, v);
+	lin_verifier_set_statement_t(c->V, t);
+	ok = lin_verifier_verify_ctx(c->V, proof, &used, ctx, ctxlen) && used == len;
 	polyvec_free(t);
-	stmt_clear(&st);
 	return ok;
 }
