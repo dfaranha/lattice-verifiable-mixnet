@@ -28,6 +28,8 @@
  * CRT components) and the decryption proofs are attacked.
  */
 
+#include <malloc.h>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1239,6 +1241,12 @@ static void test(void) {
 
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
+	/* LaZer's large temporaries were mmapped and unmapped on every proof
+	 * (13 million page faults, 21 s of system time at 64 votes): keep them
+	 * on the heap and do not give the heap back between proofs. */
+	mallopt(M_MMAP_THRESHOLD, 32 << 20);
+	mallopt(M_TRIM_THRESHOLD, INT_MAX);	/* mallopt takes an int */
+	mallopt(M_TOP_PAD, 256 << 20);
 	rq_init();
 	imp_lnp_setup();
 	imp_mix_setup();

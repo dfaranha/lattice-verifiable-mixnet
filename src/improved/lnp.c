@@ -120,11 +120,22 @@ int imp_prove(enum imp_rel rel, uint8_t *proof, size_t *len, const int64_t *a,
 	return ok;
 }
 
+/* A verifier state per relation, kept while its statement matrix A stays the
+ * same: the ballot relation's A is fixed for the election, and a decryption
+ * batch's is the same for every trustee. LaZer keeps A only as Ds and Dm in
+ * the state, and resets t, the statement hash and the decoded proof on every
+ * verification, so only t is set again. */
+static struct {
+	int valid;
+	int64_t *a;
+	size_t alen;
+	lin_verifier_state_t V;
+} vcache[3];
+
 int imp_verify(enum imp_rel rel, const uint8_t *proof, size_t len,
 		const int64_t *a, const int64_t *tt, const uint8_t *ctx, size_t ctxlen) {
 	struct rel_info r = info(rel);
-	lin_verifier_state_t V;
-	polymat_t A;
+	const size_t alen = (size_t) r.rows * r.cols * D;
 	polyvec_t t;
 	size_t used = len;
 	int ok;
@@ -136,16 +147,35 @@ int imp_verify(enum imp_rel rel, const uint8_t *proof, size_t len,
 	}
 	int_set_i64(q, IMP_Q);
 	POLYRING_T(Rq, q, D);
-	polymat_alloc(A, Rq, r.rows, r.cols);
 	polyvec_alloc(t, Rq, r.rows);
-	set_statement(A, t, a, tt, r.rows, r.cols);
+	for (unsigned i = 0; i < r.rows; i++) {
+		set_poly(polyvec_get_elem(t, i), tt + (size_t) i * D);
+	}
+	if (!vcache[rel].valid || vcache[rel].alen != alen
+			|| memcmp(vcache[rel].a, a, alen * sizeof(int64_t)) != 0) {
+		polymat_t A;
 
-	lin_verifier_init(V, r.ppseed, r.params);
-	lin_verifier_set_statement(V, A, t);
-	ok = lin_verifier_verify_ctx(V, proof, &used, ctx, ctxlen) && used == len;
-	lin_verifier_clear(V);
-
-	polymat_free(A);
+		if (vcache[rel].valid) {
+			lin_verifier_clear(vcache[rel].V);
+			free(vcache[rel].a);
+		}
+		vcache[rel].a = malloc(alen * sizeof(int64_t));
+		memcpy(vcache[rel].a, a, alen * sizeof(int64_t));
+		vcache[rel].alen = alen;
+		polymat_alloc(A, Rq, r.rows, r.cols);
+		for (unsigned i = 0; i < r.rows; i++) {
+			for (unsigned j = 0; j < r.cols; j++) {
+				set_poly(polymat_get_elem(A, i, j), a + ((size_t) i * r.cols + j) * D);
+			}
+		}
+		lin_verifier_init(vcache[rel].V, r.ppseed, r.params);
+		lin_verifier_set_statement_A(vcache[rel].V, A);
+		polymat_free(A);
+		vcache[rel].valid = 1;
+	}
+	lin_verifier_set_statement_t(vcache[rel].V, t);
+	ok = lin_verifier_verify_ctx(vcache[rel].V, proof, &used, ctx, ctxlen)
+			&& used == len;
 	polyvec_free(t);
 	return ok;
 }
