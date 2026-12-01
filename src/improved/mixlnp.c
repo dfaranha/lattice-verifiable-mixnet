@@ -2,8 +2,8 @@
  * @file
  *
  * The LNP part of a mixer's proof (include/improved/mixlnp.h): LaZer's LNP
- * toolbox driven directly, as karuta-voting's shuffle does, because the
- * statement is quadratic (lin-codegen states linear relations only) and the
+ * toolbox driven directly, because the statement is quadratic (lin-codegen
+ * states linear relations only) and the
  * Ajtai commitment tA1 must be fixed before the challenges that define the
  * statement. abdlop_commit is deterministic in (s1, m, s2) and tA1 does not
  * depend on m, so imp_mix_commit computes tA1 with m = 0 and imp_mix_prove
@@ -11,7 +11,7 @@
  *
  * The parameters lazer/improved_mix.h come from lazer/improved_mix.py through
  * the local copy lazer/codegen/lnp-tbox-codegen.sage (modulus pinned to
- * Q = p q', and karuta-voting's fix F1 to the extension rows).
+ * Q = p q', and a fix to the extension rows; see the comments there).
  */
 
 #include <stdlib.h>

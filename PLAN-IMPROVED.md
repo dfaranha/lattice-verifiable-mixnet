@@ -109,7 +109,7 @@ R-linear. So lin-codegen can express neither the products nor a sound compressio
 **LNP toolbox** (`lnp_tbox_prove` / `lnp_tbox_verify`, `src/lnp-tbox.c`, parameters from
 `scripts/lnp-tbox-codegen.sage`) proves, for a committed (s1 short, m arbitrary), quadratic
 equations over R_Q in the vector (s1, sigma(s1), m, sigma(m)), exact l2 norms on parts of s1, and
-binarity: everything the argument needs. We drive it directly, as karuta-voting's shuffle does.
+binarity: everything the argument needs. We drive it directly.
 No change to LaZer; the codegen is a local copy (`lazer/codegen/`, see below).
 
 **Rings and moduli.** The proof ring is R_Q^(d) = Z_Q[Y]/(Y^128 + 1), d = 128, with
@@ -147,8 +147,8 @@ Outputs in batches of B = 16 (positions bB+1..bB+B; the last batch padded).
 
 1. Commit: for each batch b, the LNP toolbox's Ajtai commitment tA1_b to s1_b = (w of the
    batch's B outputs, mu_{b-1}, mu_b) (and LaZer's slack polynomials for the exact norms), with
-   fresh s2_b: computed early with `abdlop_commit` (m = 0; tA1 does not depend on m), as in
-   karuta-voting. mu_b in {-1,0,1}^(17 d) is the randomness of the boundary commitment C_b;
+   fresh s2_b: computed early with `abdlop_commit` (m = 0; tA1 does not depend on m).
+   mu_b in {-1,0,1}^(17 d) is the randomness of the boundary commitment C_b;
    mu_0 = mu_nb = 0.
 2. Challenges: (gamma, delta, rho) = XOF(H0), H0 = H(eid, t, n, L_{t-1}, L_t, tA1_1, ..., tA1_nb).
 3. Running products over the whole list: P_0 = 1, P_i = P_{i-1} (rho - y_i), so P_n =
@@ -206,7 +206,7 @@ product over the inputs that went into the first bB outputs. Nothing else is pub
   cannot state the argument. The batches are still linked into one permutation of the whole list.
 - The codegen is a local copy of LaZer's (`lazer/codegen/`, from the shared checkout at
   d8e6219) with: the modulus pinned to Q = p q' (a composite q was not usable: its log2q1 path
-  fails), karuta-voting's F1 (the extension rows lext without the approximate infinity proof),
+  fails), a fix to the extension rows lext without the approximate infinity proof,
   DELTA_TARGET honoured when the parameter file is loaded directly, and the report printed.
 
 ## Stage 3: done (2026-11-24)

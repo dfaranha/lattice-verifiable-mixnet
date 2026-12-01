@@ -502,7 +502,7 @@ for i in range(len(moduli)):
     Ppmodq += [redc(Mod(P/moduli[i], q), q)]
 Ppmodq_array = strlist2ptrarray(Ppmodq_str)
 
-# improved (karuta-voting's F1): the extension rows of t_B hold the projection
+# improved: the extension rows of t_B hold the projection
 # masks, 256/d rows for the exact norms and binary part (if any) and 256/d for
 # the approximate infinity proof (if any), as src/lnp-tbox.c computes them
 # (loff). LaZer's templates used 2 (256/d) always, wrong without the

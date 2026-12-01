@@ -9,7 +9,7 @@ max_adds = 1024  # max adds/subs in crt domain
 nbit = 50 # XXX  # bit-length of moduli
 
 
-# Print if verbose == 1. improved (as karuta-voting's copy): loading the
+# Print if verbose == 1. improved: loading the
 # lattice estimator rebinds the global verbose to Sage's function of that
 # name, which silenced the report; a function counts as verbose.
 def printv(x):

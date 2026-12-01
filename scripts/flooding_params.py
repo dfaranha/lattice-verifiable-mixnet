@@ -33,7 +33,7 @@ Decryption is then correct, whatever the trustees do, when
 
 Usage:  python3 scripts/flooding_params.py [--voters 200000] [--reenc l2|linf|bnd]
 The lattice estimator is looked up in $LATTICE_ESTIMATOR, then in
-../karuta-voting/third_party/lattice-estimator; results are cached in
+../../lattice-estimator; results are cached in
 scripts/flooding_cache.json.
 """
 
@@ -45,7 +45,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for cand in (os.environ.get("LATTICE_ESTIMATOR", ""),
-             os.path.join(HERE, "..", "..", "karuta-voting", "third_party", "lattice-estimator")):
+             os.path.join(HERE, "..", "..", "lattice-estimator")):
     if cand and os.path.isdir(cand):
         sys.path.insert(0, cand)
         break
