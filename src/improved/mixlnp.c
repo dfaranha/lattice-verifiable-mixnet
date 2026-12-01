@@ -21,7 +21,6 @@
 #include "../../lazer/improved_mix.h"
 #include "improved/lnp.h"
 #include "improved/mixlnp.h"
-#include "lnp_norms.h"
 
 #define DD 		IMP_MIX_DEG
 #define BT 		IMP_MIX_BATCH
@@ -476,10 +475,6 @@ static int dec_rest(batch_t *b, const uint8_t *in, size_t *used) {
 /* Prove and verify                                                           */
 /*----------------------------------------------------------------------------*/
 
-/* Proofs the mixer makes before giving up: 2^-3 per failure, so 43 in a
- * row happen with probability below 2^-128. */
-#define IMP_MIX_PROVE_TRIES 43
-
 int imp_mix_commit(uint8_t *ta1, const int64_t *w, const int64_t *mu_prev,
 		const int64_t *mu_next, const uint8_t s2seed[32]) {
 	batch_t b;
@@ -513,33 +508,19 @@ int imp_mix_prove(uint8_t *proof, size_t *len, const int64_t *w,
 	abdlop_commit(b.tA1, b.tA2, b.tB, b.s1, b.m, b.s2, A1, A2prime, Bprime,
 			TBOX);
 	stmt_build(&st, in);
-	/* As in lnp.c's imp_prove: LaZer's toolbox proof is complete only with
-	 * probability 1 - 2^-3 (the codegen's "correctness error" line), and
-	 * lnp_tbox_prove does not report a proof that fails. The prover checks
-	 * its own with the part of the public verifier that can fail
-	 * (imp_lnp_norms_ok) and draws a fresh masking seed until it passes; the
-	 * commitments (tA1, published before the challenges, and tB) stay as
-	 * they are. */
-	int ok = 0;
-	for (int k = 0; k < IMP_MIX_PROVE_TRIES && !ok; k++) {
-		memcpy(h, hash, 32);
-		abdlop_hashcomm(h, b.tA1, b.tB, TBOX);
-		bytes_urandom(seed, sizeof(seed));
-		lnp_tbox_prove(h, b.tB, b.h, b.c, b.z1, b.z21, b.hint, b.z3, b.z4, b.s1,
-				b.m, b.s2, b.tA2, A1, A2prime, Bprime, st.R2, st.r1, NEQ, NULL, NULL,
-				NULL, 0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL, NULL, seed,
-				P_);
-		n1 = enc_ta1(proof, b.tA1);
-		*len = n1 + enc_rest(proof + n1, &b);
-		/* enc_rest left z1 and z3 centred as encoded; z4 is not used. */
-		ok = *len <= imp_mix_proof_max()
-				&& (!check || imp_lnp_norms_ok(P_, b.z1, b.z3, b.z4));
-#ifdef IMP_CHECK_NORMS
-		if (check) {
-			imp_lnp_norms_agree(ok, imp_mix_verify(proof, *len, in, hash));
-		}
-#endif
-	}
+	/* lnp_tbox_prove (LaZer f795218 or later) makes the proof again, from
+	 * the same commitments, until it passes the verifier's bounds, and
+	 * returns whether it did. */
+	memcpy(h, hash, 32);
+	abdlop_hashcomm(h, b.tA1, b.tB, TBOX);
+	bytes_urandom(seed, sizeof(seed));
+	int passed = lnp_tbox_prove(h, b.tB, b.h, b.c, b.z1, b.z21, b.hint, b.z3,
+			b.z4, b.s1, b.m, b.s2, b.tA2, A1, A2prime, Bprime, st.R2, st.r1, NEQ,
+			NULL, NULL, NULL, 0, st.Es, st.Em, st.v, NULL, NULL, NULL, NULL, NULL,
+			NULL, seed, P_);
+	n1 = enc_ta1(proof, b.tA1);
+	*len = n1 + enc_rest(proof + n1, &b);
+	int ok = *len <= imp_mix_proof_max() && (!check || passed);
 	stmt_clear(&st);
 	batch_free(&b);
 	return ok;
